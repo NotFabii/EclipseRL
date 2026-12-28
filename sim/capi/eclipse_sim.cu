@@ -409,7 +409,7 @@ __device__ __forceinline__ unsigned carsToProcess(const uint32_t* __restrict__ g
 
 template <int NC>
 __device__ __forceinline__ void preTickCar(const ArenaView& A, uint32_t* __restrict__ g, int nSims, const float* __restrict__ ctlIn,
-                                           const Aux& aux, int bodyId, int i, int c)
+                                           const Aux& aux, int bodyId, int i, int c, bool multiCar)
 {
     CarState car;
     ldCar(car, g, c, i, nSims);
@@ -481,7 +481,7 @@ __device__ __forceinline__ void preTickCar(const ArenaView& A, uint32_t* __restr
 
     stCar(car, g, c, i, nSims);
     stFT(aux.ft, c, i, nSims, car.totalForce, car.totalTorque);
-    if (pBall || pCars) stV3((uint32_t*)aux.ft, 6 * NC + 3 * c, i, nSims, car.vel0);     // only hits need it
+    if (!multiCar && (pBall || pCars)) stV3((uint32_t*)aux.ft, 6 * NC + 3 * c, i, nSims, car.vel0);     // only hits need it
 }
 
 
@@ -506,8 +506,17 @@ kCarPreTickT(ArenaView A, uint32_t* __restrict__ g, int nSims, const float* __re
     if constexpr (FREEZE_ON_GOAL) {
         if (subTick > 0 && goal[i] != 0) return;
     }
-    for (unsigned todo = carsToProcess<NC>(g, i, nSims, aux, cBodies[bodyId], self); todo; todo &= todo - 1u)
-        preTickCar<NC>(A, g, nSims, ctlIn, aux, bodyId, i, __ffs(todo) - 1);
+    unsigned todo = carsToProcess<NC>(g, i, nSims, aux, cBodies[bodyId], self);
+    const bool multiCar = (todo & (todo - 1u)) != 0u;
+    if (multiCar) {
+        // Save start-of-tick vel0 for all cars in the interaction group before wheel-on-car pushes mutate vel
+        for (unsigned m = todo; m; m &= m - 1u) {
+            const int c = __ffs(m) - 1;
+            stV3((uint32_t*)aux.ft, 6 * NC + 3 * c, i, nSims, ldV3(g, CAR_W0 + c * CAR_WN + 3, i, nSims));
+        }
+    }
+    for (; todo; todo &= todo - 1u)
+        preTickCar<NC>(A, g, nSims, ctlIn, aux, bodyId, i, __ffs(todo) - 1, multiCar);
 }
 
 // ---------------------------------------------------------------- Stage 2: Zero-stack fast path + warp compaction

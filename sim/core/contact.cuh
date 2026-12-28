@@ -145,12 +145,20 @@ ESIM_HD int sortCachedPoints(const Manifold& m, const MPoint& pt)
     return idx;
 }
 
-ESIM_HD void manifoldAdd(Manifold& m, const MPoint& pt)
+ESIM_HD void manifoldAdd(Manifold& m, const MPoint& pt, float thr)
 {
-    int idx = m.n;
-    if (idx == MANIFOLD_POINTS) idx = sortCachedPoints(m, pt);
-    else m.n++;
-    if (idx < 0) idx = 0;
+    int idx = -1;
+    float best = thr * thr;
+    for (int i = 0; i < m.n; i++) {
+        const float q = len2(m.p[i].locA - pt.locA);
+        if (q < best) { best = q; idx = i; }
+    }
+    if (idx < 0) {
+        idx = m.n;
+        if (idx == MANIFOLD_POINTS) idx = sortCachedPoints(m, pt);
+        else m.n++;
+        if (idx < 0) idx = 0;
+    }
     m.p[idx] = pt;
 }
 
@@ -187,7 +195,7 @@ ESIM_HD Manifold* manifoldFor(Manifold* ms, int obj)
     return freeSlot;
 }
 
-ESIM_HD void addBallPoint(Manifold* ms, int obj, V3 pos, const M3& rot, V3 pB, V3 n, float dist)
+ESIM_HD void addBallPoint(Manifold* ms, int obj, V3 pos, const M3& rot, V3 pB, V3 n, float dist, float thr)
 {
     Manifold* m = manifoldFor(ms, obj);
     if (!m) return;   // overflow (more than BALL_MANIFOLDS objects at once) – not expected
@@ -195,7 +203,7 @@ ESIM_HD void addBallPoint(Manifold* ms, int obj, V3 pos, const M3& rot, V3 pB, V
     const V3 pA = pB + n * dist;
     pt.locA = mulT(rot, pA - pos);
     pt.pB = pB; pt.n = n; pt.dist = dist;
-    manifoldAdd(*m, pt);
+    manifoldAdd(*m, pt, thr);
 }
 
 // Ball–arena contact search for one tick (fresh manifolds): insert points, then refresh.
@@ -215,15 +223,15 @@ ESIM_HD bool ballArenaContacts(const ArenaView& A, Manifold* ms, V3 c, const M3&
             const TriData t = loadTri(A.tris + ti);
             V3 p, n;
             float d;
-            if (sphereTri(c, r, thr, t, loadInfo(A.triInfo + ti), p, n, d)) addBallPoint(ms, ldro(A.triMesh + ti), c, rot, p, n, d);
+            if (sphereTri(c, r, thr, t, loadInfo(A.triInfo + ti), p, n, d)) addBallPoint(ms, ldro(A.triMesh + ti), c, rot, p, n, d, thr);
         }
     }
     // planes (RocketSim adds them in addition to the meshes; btConvexPlaneCollisionAlgorithm)
-    { const float d = c.z - r;       if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 0, c, rot, v3(c.x, c.y, 0.f), v3(0, 0, 1), d); }
+    { const float d = c.z - r;       if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 0, c, rot, v3(c.x, c.y, 0.f), v3(0, 0, 1), d, thr); }
     if (!inSafe) {
-        { const float d = H - (c.z + r); if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 1, c, rot, v3(c.x, c.y, H), v3(0, 0, -1), d); }
-        { const float d = c.x - r + X;   if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 2, c, rot, v3(-X, c.y, c.z), v3(1, 0, 0), d); }
-        { const float d = X - (c.x + r); if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 3, c, rot, v3(X, c.y, c.z), v3(-1, 0, 0), d); }
+        { const float d = H - (c.z + r); if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 1, c, rot, v3(c.x, c.y, H), v3(0, 0, -1), d, thr); }
+        { const float d = c.x - r + X;   if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 2, c, rot, v3(-X, c.y, c.z), v3(1, 0, 0), d, thr); }
+        { const float d = X - (c.x + r); if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 3, c, rot, v3(X, c.y, c.z), v3(-1, 0, 0), d, thr); }
     }
     bool any = false;
     for (int i = 0; i < BALL_MANIFOLDS; i++) {
