@@ -25,7 +25,7 @@ static thread_local std::string g_err;
 #define CKR(x, ret) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { g_err = std::string(#x) + ": " + cudaGetErrorString(e_); return ret; } } while (0)
 
 ESIM_API const char* esim_last_error() { return g_err.c_str(); }
-ESIM_API int esim_version() { return 4; }
+ESIM_API int esim_version() { return 5; }
 
 __constant__ CarConst cBodies[N_BODIES];
 
@@ -245,7 +245,7 @@ __device__ __forceinline__ unsigned hmix(unsigned a, unsigned b, unsigned c)
 }
 
 template <int NC>
-__device__ __noinline__ void kickoffT(BallState& ball, CarState* cars, PadState& pads, int& tick, unsigned key, float spawnZ)
+__device__ __noinline__ void kickoffT(BallState& ball, CarState* cars, PadState& pads, int& tick, unsigned key, float spawnZ, int nBlue)
 {
     ball = {};
     ball.pos = v3(0.f, 0.f, BALL_REST_Z * UU_TO_BT);
@@ -253,7 +253,7 @@ __device__ __noinline__ void kickoffT(BallState& ball, CarState* cars, PadState&
     tick = 0;
     for (int c = 0; c < NC; c++) {
         cars[c] = {};
-        cars[c].team = c < NC / 2 ? 0 : 1;
+        cars[c].team = c < nBlue ? 0 : 1;
         cars[c].rot = identity3();
         cars[c].boost = 33.3f;
         cars[c].onGround = 1;
@@ -271,12 +271,12 @@ __device__ __noinline__ void kickoffT(BallState& ball, CarState* cars, PadState&
 }
 
 template <int NC>
-__device__ __noinline__ void kickoffKeepBroadphaseT(BallState& ball, CarState* cars, PadState& pads, int& tick, unsigned key, float spawnZ)
+__device__ __noinline__ void kickoffKeepBroadphaseT(BallState& ball, CarState* cars, PadState& pads, int& tick, unsigned key, float spawnZ, int nBlue)
 {
     const int savedTick = tick;
     BpSave bs;
     bpSave(bs, ball, cars, NC);
-    kickoffT<NC>(ball, cars, pads, tick, key, spawnZ);
+    kickoffT<NC>(ball, cars, pads, tick, key, spawnZ, nBlue);
     bpRestore(bs, ball, cars, NC);
     tick = savedTick;
 }
@@ -322,6 +322,7 @@ struct Aux {
     int32_t* epTicks;       // [nSims] physics ticks since the episode started (esim_transition)
     uint32_t* dCounter;     // [1] monotonic step counter on GPU (for graph reuse)
     uint32_t seed;
+    int32_t nBlue;
 };
 
 template <int NC> constexpr int PAIRS_T() { return NC * (NC - 1) / 2; }
@@ -851,7 +852,7 @@ __device__ __forceinline__ void stepContacts(const ArenaView& A, uint32_t* __res
         if (!goal[i]) goal[i] = ball.pos.y > 0.f ? 1 : 2;
         if constexpr (!FREEZE_ON_GOAL) {
             const unsigned key = hmix(aux.seed, (unsigned)i, (*aux.dCounter) * 31u + (unsigned)subTick);
-            kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, K.spawnZ);
+            kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, K.spawnZ, aux.nBlue);
             forgetContacts<NC>(aux, i, nSims);
         }
     }
@@ -894,12 +895,12 @@ __global__ void kResetT(uint32_t* __restrict__ g, int nSims, const uint8_t* __re
     PadState pads;
     int tick = 0;
     if (fresh) {
-        kickoffT<NC>(ball, cars, pads, tick, key, spawnZ);
+        kickoffT<NC>(ball, cars, pads, tick, key, spawnZ, aux.nBlue);
     } else {
         ldBall(ball, g, i, nSims);
         for (int c = 0; c < NC; c++) ldCar(cars[c], g, c, i, nSims);
         tick = ldI(g, TICK_W_T<NC>(), i, nSims);
-        kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, spawnZ);
+        kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, spawnZ, aux.nBlue);
     }
     stBall(ball, g, i, nSims);
     for (int c = 0; c < NC; c++) stCar(cars[c], g, c, i, nSims);
@@ -975,6 +976,95 @@ __global__ void kExportT(const uint32_t* __restrict__ g, int nSims, const Aux au
     if (i < nSims) exportSimT<NC>(g, i, nSims, aux.touched[i], out);
 }
 
+template <int NC>
+__device__ __forceinline__ void exportSimExtT(const uint32_t* g, int i, int nSims, int bits, float* out)
+{
+    constexpr int W = ESIM_BALL_W + NC * ESIM_CAR_EXT_W + ESIM_PADS_W;
+    float* o = out + (size_t)i * W;
+    o[0] = ldF(g, 0, i, nSims) * BT_TO_UU;
+    o[1] = ldF(g, 1, i, nSims) * BT_TO_UU;
+    o[2] = ldF(g, 2, i, nSims) * BT_TO_UU;
+    o[3] = ldF(g, 3, i, nSims) * BT_TO_UU;
+    o[4] = ldF(g, 4, i, nSims) * BT_TO_UU;
+    o[5] = ldF(g, 5, i, nSims) * BT_TO_UU;
+    o[6] = ldF(g, 6, i, nSims);
+    o[7] = ldF(g, 7, i, nSims);
+    o[8] = ldF(g, 8, i, nSims);
+    o += 9;
+#pragma unroll
+    for (int c = 0; c < NC; c++) {
+        const int cb = CAR_W0 + c * CAR_WN;
+        o[0] = ldF(g, cb + 0, i, nSims) * BT_TO_UU;
+        o[1] = ldF(g, cb + 1, i, nSims) * BT_TO_UU;
+        o[2] = ldF(g, cb + 2, i, nSims) * BT_TO_UU;
+        o[3] = ldF(g, cb + 3, i, nSims) * BT_TO_UU;
+        o[4] = ldF(g, cb + 4, i, nSims) * BT_TO_UU;
+        o[5] = ldF(g, cb + 5, i, nSims) * BT_TO_UU;
+        o[6] = ldF(g, cb + 6, i, nSims);
+        o[7] = ldF(g, cb + 7, i, nSims);
+        o[8] = ldF(g, cb + 8, i, nSims);
+        o[9]  = ldF(g, cb + 9, i, nSims);
+        o[10] = ldF(g, cb + 12, i, nSims);
+        o[11] = ldF(g, cb + 15, i, nSims);
+        o[12] = ldF(g, cb + 11, i, nSims);
+        o[13] = ldF(g, cb + 14, i, nSims);
+        o[14] = ldF(g, cb + 17, i, nSims);
+        const uint32_t fl = ldU(g, cb + 36, i, nSims);
+        const int onGnd = (fl >> 1) & 1u;
+        const int hasDJ = (fl >> 3) & 1u;
+        const int hasFl = (fl >> 4) & 1u;
+        const float atsj = ldF(g, cb + 27, i, nSims);
+        const bool hasFlip = onGnd || (!hasFl && !hasDJ && atsj < DOUBLEJUMP_MAX_DELAY);
+        o[15] = ldF(g, cb + 23, i, nSims);
+        o[16] = (float)onGnd;
+        o[17] = hasFlip ? 1.f : 0.f;
+        o[18] = (float)((fl >> 10) & 1u);
+        o[19] = (float)((fl >> 0) & 1u);
+        o[20] = (bits >> c) & 1 ? 1.f : 0.f;
+        o[21] = (float)((fl >> 8) & 1u);
+        o[22] = (float)((fl >> 2) & 1u);    // has_jumped
+        o[23] = (float)hasDJ;               // has_double_jumped
+        o[24] = (float)hasFl;               // has_flipped
+        o[25] = (float)((fl >> 5) & 1u);    // is_flipping
+        o[26] = (float)((fl >> 6) & 1u);    // is_jumping
+        o[27] = atsj;                       // air_time_since_jump
+        o[28] = ldF(g, cb + 24, i, nSims);  // jump_time
+        o[29] = ldF(g, cb + 25, i, nSims);  // flip_time
+        o[30] = ldF(g, cb + 28, i, nSims);  // handbrake_val
+        o[31] = ldF(g, cb + 31, i, nSims);  // supersonic_time
+        o[32] = ldF(g, cb + 29, i, nSims);  // boosting_time
+        o[33] = ldF(g, cb + 35, i, nSims);  // demo_respawn_timer
+        o[34] = (float)((fl >> 11) & 1u);   // world_contact
+        o[35] = ldF(g, cb + 20, i, nSims);  // world_contact_normal.x
+        o[36] = ldF(g, cb + 21, i, nSims);  // world_contact_normal.y
+        o[37] = ldF(g, cb + 22, i, nSims);  // world_contact_normal.z
+        o[38] = (float)((fl >> 14) & 0xFu); // wheel_contacts_mask
+        o[39] = ldF(g, cb + 18, i, nSims);  // flip_rel_torque.x
+        o[40] = ldF(g, cb + 19, i, nSims);  // flip_rel_torque.y
+        o[41] = (float)((fl >> 12) & 1u);   // last_jump
+        o += ESIM_CAR_EXT_W;
+    }
+    const int pb = PAD_W0_T<NC>();
+    const uint64_t inactive = (uint64_t)ldU(g, pb + 17, i, nSims) | ((uint64_t)ldU(g, pb + 18, i, nSims) << 32);
+    if (inactive == 0ull) {
+#pragma unroll
+        for (int p = 0; p < N_PADS; p++) o[p] = 0.f;
+    } else {
+        for (int w = 0; w < 17; w++) {
+            const uint32_t pk = ldU(g, pb + w, i, nSims);
+            o[2 * w]     = (float)(pk & 0xFFFFu) * TICK_DT;
+            o[2 * w + 1] = (float)(pk >> 16) * TICK_DT;
+        }
+    }
+}
+
+template <int NC>
+__global__ void kExportExtT(const uint32_t* __restrict__ g, int nSims, const Aux aux, float* __restrict__ out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nSims) exportSimExtT<NC>(g, i, nSims, aux.touched[i], out);
+}
+
 // ---------------------------------------------------------------- Transition: final state, episode end, reset, new state
 template <int NC>
 __global__ void __launch_bounds__(128)
@@ -1007,7 +1097,7 @@ kFinishTransitionT(uint32_t* g, int nSims, int tickSkip, int maxTicks, int noTou
     for (int c = 0; c < NC; c++) ldCar(cars[c], g, c, i, nSims);
     int tick = ldI(g, TICK_W_T<NC>(), i, nSims);
     const unsigned key = hmix(aux.seed, (unsigned)i, (*aux.dCounter) * 31u + 7u);
-    kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, cBodies[bodyId].spawnZ);
+    kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, cBodies[bodyId].spawnZ, aux.nBlue);
     stBall(ball, g, i, nSims);
 #pragma unroll
     for (int c = 0; c < NC; c++) stCar(cars[c], g, c, i, nSims);
@@ -1019,6 +1109,32 @@ kFinishTransitionT(uint32_t* g, int nSims, int tickSkip, int maxTicks, int noTou
     aux.noTouchTicks[i] = 0;
     aux.epTicks[i] = 0;
     exportSimT<NC>(g, i, nSims, 0, stateOut);
+}
+
+// Direct-from-SoA ball prediction: only computes arenas with dirtyMask == NULL || dirtyMask[i] != 0.
+__global__ void __launch_bounds__(64)
+kPredictBallLive(ArenaView A, const uint32_t* __restrict__ g, int nSims, const uint8_t* __restrict__ dirtyMask,
+                 float* __restrict__ out, int nSteps, int tickSkip)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nSims) return;
+    if (dirtyMask && !dirtyMask[i]) return;
+    BallState b{};
+    b.pos = ldV3(g, 0, i, nSims);
+    b.vel = ldV3(g, 3, i, nSims);
+    b.ang = ldV3(g, 6, i, nSims);
+    float* row = out + (size_t)i * (size_t)nSteps * 6;
+    bool scored = ballScored(b);
+    for (int step = 0; step < nSteps; step++) {
+        for (int t = 0; t < tickSkip && !scored; t++) {
+            ballTickAlone(A, b);
+            ballFinish(b);
+            scored = ballScored(b);
+        }
+        row[0] = b.pos.x * BT_TO_UU; row[1] = b.pos.y * BT_TO_UU; row[2] = b.pos.z * BT_TO_UU;
+        row[3] = b.vel.x * BT_TO_UU; row[4] = b.vel.y * BT_TO_UU; row[5] = b.vel.z * BT_TO_UU;
+        row += 6;
+    }
 }
 
 // ---------------------------------------------------------------- Ball prediction (no cars, live state untouched)
@@ -1104,6 +1220,77 @@ __global__ void kSetStateT(uint32_t* __restrict__ g, int nSims, const float* __r
     aux.epTicks[i] = 0;
 }
 
+template <int NC>
+__global__ void kSetStateExtT(uint32_t* __restrict__ g, int nSims, const float* __restrict__ in,
+                              const uint8_t* __restrict__ mask, Aux aux)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nSims) return;
+    if (mask && !mask[i]) return;
+    constexpr int W = ESIM_BALL_W + NC * ESIM_CAR_EXT_W + ESIM_PADS_W;
+    const float* s = in + (size_t)i * W;
+    BallState ball{};
+    ball.pos = v3(s[0], s[1], s[2]) * UU_TO_BT;
+    ball.vel = v3(s[3], s[4], s[5]) * UU_TO_BT;
+    ball.ang = v3(s[6], s[7], s[8]);
+    s += 9;
+    CarState cars[NC];
+    for (int c = 0; c < NC; c++) {
+        CarState& k = cars[c];
+        k = {};
+        k.pos = v3(s[0], s[1], s[2]) * UU_TO_BT;
+        k.vel = v3(s[3], s[4], s[5]) * UU_TO_BT;
+        k.ang = v3(s[6], s[7], s[8]);
+        const V3 fwd = safeNormalized(v3(s[9], s[10], s[11]));
+        const V3 up  = safeNormalized(v3(s[12], s[13], s[14]));
+        const V3 rgt = safeNormalized(cross(up, fwd));
+        const V3 up2 = safeNormalized(cross(fwd, rgt));
+        k.rot = fromCols(fwd, rgt, up2);
+        k.boost = s[15];
+        k.onGround = s[16] > 0.5f ? 1 : 0;
+        k.isDemoed = s[18] > 0.5f ? 1 : 0;
+        k.team = s[19] > 0.5f ? 1 : 0;
+        k.isSupersonic = s[21] > 0.5f ? 1 : 0;
+        k.hasJumped = s[22] > 0.5f ? 1 : 0;
+        k.hasDoubleJumped = s[23] > 0.5f ? 1 : 0;
+        k.hasFlipped = s[24] > 0.5f ? 1 : 0;
+        k.isFlipping = s[25] > 0.5f ? 1 : 0;
+        k.isJumping = s[26] > 0.5f ? 1 : 0;
+        k.airTimeSinceJump = s[27];
+        k.jumpTime = s[28];
+        k.flipTime = s[29];
+        k.handbrakeVal = s[30];
+        k.supersonicTime = s[31];
+        k.boostingTime = s[32];
+        k.demoRespawnTimer = s[33];
+        k.worldContact = s[34] > 0.5f ? 1 : 0;
+        k.worldContactNormal = v3(s[35], s[36], s[37]);
+        k.wheelContacts = ((int)rintf(s[38])) & 0xF;
+        if (k.onGround && k.wheelContacts == 0) k.wheelContacts = 15;
+        if (k.onGround || k.wheelContacts != 0) k.wheelNormal = up2;
+        k.flipRelTorque = v3(s[39], s[40], 0.f);
+        k.lastJump = s[41] > 0.5f ? 1 : 0;
+        k.bumpOther = -1; k.ballTouchTick = -1; k.extraImpulseTick = -1000000;
+        k.rngState = (int)hmix(aux.seed, (unsigned)i, (unsigned)c + 17u);
+        s += ESIM_CAR_EXT_W;
+    }
+    PadState pads{};
+    padsInit(pads);
+    for (int p = 0; p < N_PADS; p++) {
+        pads.cooldown[p] = s[p] > 0.f ? s[p] : 0.f;
+    }
+    bpInitProxies(ball, cars, NC);
+    stBall(ball, g, i, nSims);
+    for (int c = 0; c < NC; c++) stCar(cars[c], g, c, i, nSims);
+    stPadsT<NC>(pads, g, i, nSims);
+    stI(g, TICK_W_T<NC>(), i, nSims, 0);
+    aux.touched[i] = 0;
+    forgetContacts<NC>(aux, i, nSims);
+    aux.respawnDue[i] = 1;
+    aux.noTouchTicks[i] = 0;
+    aux.epTicks[i] = 0;
+}
+
 // ---------------------------------------------------------------- host side + CUDA Graph capture
 struct Arena {
     ArenaView dv;
@@ -1113,14 +1300,18 @@ struct Arena {
 // Arguments of a step call. A captured graph is only valid for exactly these.
 struct StepArgs {
     const float* ctl = nullptr;
+    const float* prevCtl = nullptr;
+    int latency = 0;
     int32_t* goal = nullptr;
     uint8_t* done = nullptr;        // the members from here on are only used by esim_transition
     float* finalOut = nullptr;
     float* stateOut = nullptr;
+    float* extOut = nullptr;
     int maxTicks = 0, noTouchTicks = 0;
     bool operator==(const StepArgs& o) const {
-        return ctl == o.ctl && goal == o.goal && done == o.done && finalOut == o.finalOut && stateOut == o.stateOut &&
-               maxTicks == o.maxTicks && noTouchTicks == o.noTouchTicks;
+        return ctl == o.ctl && prevCtl == o.prevCtl && latency == o.latency && goal == o.goal &&
+               done == o.done && finalOut == o.finalOut && stateOut == o.stateOut &&
+               extOut == o.extOut && maxTicks == o.maxTicks && noTouchTicks == o.noTouchTicks;
     }
 };
 
@@ -1141,12 +1332,15 @@ struct Env {
     uint32_t* state = nullptr;
     Aux aux{};
     // Cached CUDA graphs for zero-overhead multi-tick step launches
-    StepGraph stepGraph, transitionGraph;
+    StepGraph stepGraph, transitionGraph, stepLatencyGraph, transitionLatencyGraph, stepLatencyFreezeGraph;
 };
 
 static void invalidateGraphs(Env* e) {
     e->stepGraph.clear();
     e->transitionGraph.clear();
+    e->stepLatencyGraph.clear();
+    e->transitionLatencyGraph.clear();
+    e->stepLatencyFreezeGraph.clear();
 }
 
 template <int NC, bool TRANSITION>
@@ -1157,23 +1351,58 @@ static void enqueueStepT(Env* e, const StepArgs& a, cudaStream_t s) {
     const int bsSlow = 64, nbSlow = (n + bsSlow - 1) / bsSlow, nbNear = (n * NC + bsSlow - 1) / bsSlow;
     const int nbTri = std::min((e->aux.triRoom + bsSlow - 1) / bsSlow, 512);     // fills any GPU, every thread takes several if needed
     for (int t = 0; t < e->tickSkip; t++) {
-        kCarPreTickT<NC, TRANSITION><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, a.ctl, a.goal, e->aux, e->bodyId, t);
-        kFastStepT<NC, TRANSITION><<<nbFast, bsFast, 0, s>>>(e->arena->dv, e->state, n, a.ctl, a.goal, e->aux, e->bodyId, t);
+        const float* cPtr = (t < a.latency && a.prevCtl != nullptr) ? a.prevCtl : a.ctl;
+        kCarPreTickT<NC, TRANSITION><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
+        kFastStepT<NC, TRANSITION><<<nbFast, bsFast, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
         kCarTrisT<NC><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
         kTriGjkT<NC><<<nbTri, bsSlow, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
         kCarArenaT<NC><<<nbNear, bsSlow, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
-        kSlowStepT<NC, TRANSITION><<<nbSlow, bsSlow, 0, s>>>(e->arena->dv, e->state, n, a.ctl, a.goal, e->aux, e->bodyId, t);
+        kSlowStepT<NC, TRANSITION><<<nbSlow, bsSlow, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
     }
     if constexpr (TRANSITION)
         kFinishTransitionT<NC><<<nbFast, bsFast, 0, s>>>(e->state, n, e->tickSkip, a.maxTicks, a.noTouchTicks, e->bodyId,
                                                          a.goal, e->aux, a.done, a.finalOut, a.stateOut);
 }
 
+template <int NC>
+static void enqueueStepFreezeExtT(Env* e, const StepArgs& a, cudaStream_t s) {
+    const int n = e->nSims;
+    const int bsCar = 128, nbCar = (n * NC + bsCar - 1) / bsCar;
+    const int bsFast = 128, nbFast = (n + bsFast - 1) / bsFast;
+    const int bsSlow = 64, nbSlow = (n + bsSlow - 1) / bsSlow, nbNear = (n * NC + bsSlow - 1) / bsSlow;
+    const int nbTri = std::min((e->aux.triRoom + bsSlow - 1) / bsSlow, 512);
+    for (int t = 0; t < e->tickSkip; t++) {
+        const float* cPtr = (t < a.latency && a.prevCtl != nullptr) ? a.prevCtl : a.ctl;
+        kCarPreTickT<NC, true><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
+        kFastStepT<NC, true><<<nbFast, bsFast, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
+        kCarTrisT<NC><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
+        kTriGjkT<NC><<<nbTri, bsSlow, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
+        kCarArenaT<NC><<<nbNear, bsSlow, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
+        kSlowStepT<NC, true><<<nbSlow, bsSlow, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
+    }
+    if (a.extOut != nullptr)
+        kExportExtT<NC><<<nbFast, bsFast, 0, s>>>(e->state, n, e->aux, a.extOut);
+}
+
+static void enqueueStepFreezeExt(Env* e, const StepArgs& a, cudaStream_t s) {
+    switch (e->nCars) {
+        case 2: enqueueStepFreezeExtT<2>(e, a, s); break;
+        case 3: enqueueStepFreezeExtT<3>(e, a, s); break;
+        case 4: enqueueStepFreezeExtT<4>(e, a, s); break;
+        case 5: enqueueStepFreezeExtT<5>(e, a, s); break;
+        default: enqueueStepFreezeExtT<6>(e, a, s); break;
+    }
+}
+
 template <bool TRANSITION>
 static void enqueueStep(Env* e, const StepArgs& a, cudaStream_t s) {
-    if (e->nCars == 2) enqueueStepT<2, TRANSITION>(e, a, s);
-    else if (e->nCars == 4) enqueueStepT<4, TRANSITION>(e, a, s);
-    else enqueueStepT<6, TRANSITION>(e, a, s);
+    switch (e->nCars) {
+        case 2: enqueueStepT<2, TRANSITION>(e, a, s); break;
+        case 3: enqueueStepT<3, TRANSITION>(e, a, s); break;
+        case 4: enqueueStepT<4, TRANSITION>(e, a, s); break;
+        case 5: enqueueStepT<5, TRANSITION>(e, a, s); break;
+        default: enqueueStepT<6, TRANSITION>(e, a, s); break;
+    }
 }
 
 template <class T> static T* upload(const std::vector<T>& v, std::vector<void*>& allocs)
@@ -1222,17 +1451,28 @@ ESIM_API void esim_arena_free(void* arena)
 
 ESIM_API int esim_state_width(int nCars) { return ESIM_BALL_W + nCars * ESIM_CAR_W + ESIM_PADS_W; }
 
-ESIM_API void* esim_create(void* arena, int nSims, int nCars, int tickSkip, uint32_t seed)
+ESIM_API void* esim_create_asym(void* arena, int nSims, int nBlue, int nOrange, int tickSkip, uint32_t seed)
 {
     if (!arena) { g_err = "arena is NULL"; return nullptr; }
-    if (nCars < 2 || nCars > MAX_CARS_SIM || nCars % 2) { g_err = "n_cars must be 2, 4 or 6"; return nullptr; }
+    if (nBlue < 1 || nOrange < 1 || nBlue > 5 || nOrange > 5 || (nBlue + nOrange) > MAX_CARS_SIM) {
+        g_err = "n_blue and n_orange must be >= 1 with n_blue + n_orange <= 6"; return nullptr;
+    }
     if (nSims < 1 || tickSkip < 1) { g_err = "n_sims and tick_skip must be >= 1"; return nullptr; }
+    const int nCars = nBlue + nOrange;
     Env* e = new Env;
     e->arena = (Arena*)arena;
     e->nSims = nSims; e->nCars = nCars; e->tickSkip = tickSkip;
     e->bodyId = BODY_OCTANE;
     e->counter = 0;
-    const int totalW = (nCars == 2) ? TOTAL_W_T<2>() : ((nCars == 4) ? TOTAL_W_T<4>() : TOTAL_W_T<6>());
+    e->aux.nBlue = nBlue;
+    int totalW = 0;
+    switch (nCars) {
+        case 2: totalW = TOTAL_W_T<2>(); break;
+        case 3: totalW = TOTAL_W_T<3>(); break;
+        case 4: totalW = TOTAL_W_T<4>(); break;
+        case 5: totalW = TOTAL_W_T<5>(); break;
+        default: totalW = TOTAL_W_T<6>(); break;
+    }
     CKR(cudaMalloc(&e->state, (size_t)totalW * 4 * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.touched, sizeof(int32_t) * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.ft, (size_t)9 * nCars * nSims * sizeof(float)), nullptr);
@@ -1259,11 +1499,21 @@ ESIM_API void* esim_create(void* arena, int nSims, int nCars, int tickSkip, uint
     CKR(cudaMemset(e->aux.dCounter, 0, sizeof(uint32_t)), nullptr);
     e->aux.seed = seed;
     const int bs = 128, nb = (nSims + bs - 1) / bs;
-    if (nCars == 2) kResetT<2><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId);
-    else if (nCars == 4) kResetT<4><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId);
-    else kResetT<6><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId);
+    switch (nCars) {
+        case 2: kResetT<2><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId); break;
+        case 3: kResetT<3><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId); break;
+        case 4: kResetT<4><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId); break;
+        case 5: kResetT<5><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId); break;
+        default: kResetT<6><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId); break;
+    }
     CKR(cudaDeviceSynchronize(), nullptr);
     return e;
+}
+
+ESIM_API void* esim_create(void* arena, int nSims, int nCars, int tickSkip, uint32_t seed)
+{
+    if (nCars < 2 || nCars > MAX_CARS_SIM || nCars % 2) { g_err = "n_cars must be 2, 4 or 6"; return nullptr; }
+    return esim_create_asym(arena, nSims, nCars / 2, nCars / 2, tickSkip, seed);
 }
 
 ESIM_API void esim_free(void* env)
@@ -1311,9 +1561,13 @@ ESIM_API int esim_reset(void* env, const uint8_t* mask, void* stream)
     cudaStream_t s = (cudaStream_t)stream;
     const int bs = 128, nb = (e->nSims + bs - 1) / bs;
     const unsigned cnt = e->counter++;
-    if (e->nCars == 2) kResetT<2><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId);
-    else if (e->nCars == 4) kResetT<4><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId);
-    else kResetT<6><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId);
+    switch (e->nCars) {
+        case 2: kResetT<2><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId); break;
+        case 3: kResetT<3><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId); break;
+        case 4: kResetT<4><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId); break;
+        case 5: kResetT<5><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId); break;
+        default: kResetT<6><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId); break;
+    }
     CKR(cudaGetLastError(), 1);
     return 0;
 }
@@ -1393,9 +1647,13 @@ ESIM_API int esim_export(void* env, float* out, void* stream)
     Env* e = (Env*)env;
     cudaStream_t s = (cudaStream_t)stream;
     const int bs = 128, nb = (e->nSims + bs - 1) / bs;
-    if (e->nCars == 2) kExportT<2><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out);
-    else if (e->nCars == 4) kExportT<4><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out);
-    else kExportT<6><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out);
+    switch (e->nCars) {
+        case 2: kExportT<2><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out); break;
+        case 3: kExportT<3><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out); break;
+        case 4: kExportT<4><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out); break;
+        case 5: kExportT<5><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out); break;
+        default: kExportT<6><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out); break;
+    }
     CKR(cudaGetLastError(), 1);
     return 0;
 }
@@ -1405,9 +1663,125 @@ ESIM_API int esim_set_state(void* env, const float* stateIn, const uint8_t* mask
     Env* e = (Env*)env;
     cudaStream_t s = (cudaStream_t)stream;
     const int bs = 128, nb = (e->nSims + bs - 1) / bs;
-    if (e->nCars == 2) kSetStateT<2><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux);
-    else if (e->nCars == 4) kSetStateT<4><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux);
-    else kSetStateT<6><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux);
+    switch (e->nCars) {
+        case 2: kSetStateT<2><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux); break;
+        case 3: kSetStateT<3><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux); break;
+        case 4: kSetStateT<4><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux); break;
+        case 5: kSetStateT<5><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux); break;
+        default: kSetStateT<6><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux); break;
+    }
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
+ESIM_API int esim_state_ext_width(int nCars) { return ESIM_BALL_W + nCars * ESIM_CAR_EXT_W + ESIM_PADS_W; }
+
+ESIM_API int esim_export_ext(void* env, float* out, void* stream)
+{
+    Env* e = (Env*)env;
+    cudaStream_t s = (cudaStream_t)stream;
+    const int bs = 128, nb = (e->nSims + bs - 1) / bs;
+    switch (e->nCars) {
+        case 2: kExportExtT<2><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out); break;
+        case 3: kExportExtT<3><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out); break;
+        case 4: kExportExtT<4><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out); break;
+        case 5: kExportExtT<5><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out); break;
+        default: kExportExtT<6><<<nb, bs, 0, s>>>(e->state, e->nSims, e->aux, out); break;
+    }
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
+ESIM_API int esim_set_state_ext(void* env, const float* stateIn, const uint8_t* mask, void* stream)
+{
+    Env* e = (Env*)env;
+    cudaStream_t s = (cudaStream_t)stream;
+    const int bs = 128, nb = (e->nSims + bs - 1) / bs;
+    switch (e->nCars) {
+        case 2: kSetStateExtT<2><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux); break;
+        case 3: kSetStateExtT<3><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux); break;
+        case 4: kSetStateExtT<4><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux); break;
+        case 5: kSetStateExtT<5><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux); break;
+        default: kSetStateExtT<6><<<nb, bs, 0, s>>>(e->state, e->nSims, stateIn, mask, e->aux); break;
+    }
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
+ESIM_API int esim_step_latency(void* env, const float* prevCtl, const float* ctl, int latency,
+                               int32_t* goal, void* stream)
+{
+    Env* e = (Env*)env;
+    if (latency < 0 || latency > e->tickSkip) { g_err = "latency must be in [0, tick_skip]"; return 1; }
+    StepArgs a;
+    a.ctl = ctl; a.prevCtl = prevCtl; a.latency = latency; a.goal = goal;
+    return launchStep<false>(e, e->stepLatencyGraph, a, (cudaStream_t)stream);
+}
+
+ESIM_API int esim_transition_latency(void* env, const float* prevCtl, const float* ctl, int latency,
+                                     int32_t* goal, uint8_t* done, float* finalOut, float* stateOut,
+                                     int maxTicks, int noTouchTicks, void* stream)
+{
+    Env* e = (Env*)env;
+    if (latency < 0 || latency > e->tickSkip) { g_err = "latency must be in [0, tick_skip]"; return 1; }
+    StepArgs a;
+    a.ctl = ctl; a.prevCtl = prevCtl; a.latency = latency; a.goal = goal;
+    a.done = done; a.finalOut = finalOut; a.stateOut = stateOut;
+    a.maxTicks = maxTicks; a.noTouchTicks = noTouchTicks;
+    return launchStep<true>(e, e->transitionLatencyGraph, a, (cudaStream_t)stream);
+}
+
+ESIM_API int esim_step_latency_freeze(void* env, const float* prevCtl, const float* ctl, int latency,
+                                      int32_t* goal, float* extOut, void* stream)
+{
+    Env* e = (Env*)env;
+    if (latency < 0 || latency > e->tickSkip) { g_err = "latency must be in [0, tick_skip]"; return 1; }
+    StepArgs a;
+    a.ctl = ctl; a.prevCtl = prevCtl; a.latency = latency; a.goal = goal; a.extOut = extOut;
+    cudaStream_t s = (cudaStream_t)stream;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (s && cudaStreamIsCapturing(s, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+        enqueueStepFreezeExt(e, a, s);
+        CKR(cudaGetLastError(), 1);
+        return 0;
+    }
+    StepGraph& g = e->stepLatencyFreezeGraph;
+    if (!g.exec || !(g.args == a)) {
+        g.clear();
+        cudaStream_t capStream = s;
+        const bool ownStream = (capStream == nullptr);
+        if (ownStream) CKR(cudaStreamCreateWithFlags(&capStream, cudaStreamNonBlocking), 1);
+        cudaError_t ce = cudaStreamBeginCapture(capStream, cudaStreamCaptureModeThreadLocal);
+        if (ce == cudaSuccess) {
+            enqueueStepFreezeExt(e, a, capStream);
+            cudaGraph_t graph = nullptr;
+            ce = cudaStreamEndCapture(capStream, &graph);
+            if (ce == cudaSuccess && graph != nullptr) {
+                ce = cudaGraphInstantiate(&g.exec, graph, nullptr, nullptr, 0);
+                cudaGraphDestroy(graph);
+                if (ce == cudaSuccess) g.args = a;
+                else g.exec = nullptr;
+            }
+        }
+        if (ownStream) cudaStreamDestroy(capStream);
+    }
+    if (g.exec) {
+        CKR(cudaGraphLaunch(g.exec, s), 1);
+        return 0;
+    }
+    enqueueStepFreezeExt(e, a, s);
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
+ESIM_API int esim_predict_ball_live(void* env, const uint8_t* dirtyMask, float* out,
+                                    int nSteps, int tickSkip, void* stream)
+{
+    Env* e = (Env*)env;
+    if (nSteps < 1 || tickSkip < 1) { g_err = "n_steps and tick_skip must be >= 1"; return 1; }
+    const int bs = 64, nb = (e->nSims + bs - 1) / bs;
+    kPredictBallLive<<<nb, bs, 0, (cudaStream_t)stream>>>(e->arena->dv, e->state, e->nSims, dirtyMask, out,
+                                                          nSteps, tickSkip);
     CKR(cudaGetLastError(), 1);
     return 0;
 }

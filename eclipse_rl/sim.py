@@ -10,10 +10,11 @@ import torch
 
 BALL_W = 9
 CAR_W = 22
+CAR_EXT_W = 42
 PADS_W = 34
 CTL_W = 8
 N_PADS = 34
-LIB_VERSION = 4     # esim_version() of the library this file belongs to
+LIB_VERSION = 5     # esim_version() of the library this file belongs to
 
 BODY_OCTANE = 0
 BODY_DOMINUS = 1
@@ -57,6 +58,9 @@ def _load_library() -> ctypes.CDLL:
     lib.esim_arena_free.argtypes = [vp]
     lib.esim_create.argtypes = [vp, i32, i32, i32, u32]
     lib.esim_create.restype = vp
+    if hasattr(lib, "esim_create_asym"):
+        lib.esim_create_asym.argtypes = [vp, i32, i32, i32, i32, u32]
+        lib.esim_create_asym.restype = vp
     lib.esim_free.argtypes = [vp]
     lib.esim_state_width.argtypes = [i32]
     lib.esim_state_width.restype = i32
@@ -73,6 +77,18 @@ def _load_library() -> ctypes.CDLL:
     lib.esim_set_state.argtypes = [vp, vp, vp, vp]
     lib.esim_transition.argtypes = [vp, vp, vp, vp, vp, vp, i32, i32, vp]
     lib.esim_predict_ball.argtypes = [vp, vp, vp, i32, i32, vp]
+    lib.esim_state_ext_width.argtypes = [i32]
+    lib.esim_state_ext_width.restype = i32
+    for fn in (lib.esim_export_ext, lib.esim_set_state_ext, lib.esim_step_latency, lib.esim_transition_latency):
+        fn.restype = i32
+    lib.esim_export_ext.argtypes = [vp, vp, vp]
+    lib.esim_set_state_ext.argtypes = [vp, vp, vp, vp]
+    lib.esim_step_latency.argtypes = [vp, vp, vp, i32, vp, vp]
+    lib.esim_transition_latency.argtypes = [vp, vp, vp, i32, vp, vp, vp, vp, i32, i32, vp]
+    for fn in (lib.esim_step_latency_freeze, lib.esim_predict_ball_live):
+        fn.restype = i32
+    lib.esim_step_latency_freeze.argtypes = [vp, vp, vp, i32, vp, vp, vp]
+    lib.esim_predict_ball_live.argtypes = [vp, vp, vp, i32, i32, vp]
     return lib
 
 
@@ -150,6 +166,50 @@ class State:
             pads=s[:, BALL_W + c * CAR_W:])
 
 
+@dataclass
+class StateExt(State):
+    """Extended exported state with full car flags/timers, contacts, and continuous pad cooldowns."""
+    has_jumped: torch.Tensor
+    has_double_jumped: torch.Tensor
+    has_flipped: torch.Tensor
+    is_flipping: torch.Tensor
+    is_jumping: torch.Tensor
+    air_time_since_jump: torch.Tensor
+    jump_time: torch.Tensor
+    flip_time: torch.Tensor
+    handbrake_val: torch.Tensor
+    supersonic_time: torch.Tensor
+    boosting_time: torch.Tensor
+    demo_respawn_timer: torch.Tensor
+    world_contact: torch.Tensor
+    world_contact_normal: torch.Tensor
+    wheel_contacts_mask: torch.Tensor
+    flip_rel_torque: torch.Tensor
+    last_jump: torch.Tensor
+    pad_cooldowns: torch.Tensor
+
+    @staticmethod
+    def from_tensor(s: torch.Tensor, n_cars: int) -> "StateExt":
+        n, c = s.shape[0], n_cars
+        cars = s[:, BALL_W:BALL_W + c * CAR_EXT_W].view(n, c, CAR_EXT_W)
+        pcd = s[:, BALL_W + c * CAR_EXT_W:]
+        return StateExt(
+            ball_pos=s[:, 0:3], ball_vel=s[:, 3:6], ball_ang=s[:, 6:9],
+            car_pos=cars[..., 0:3], car_vel=cars[..., 3:6], car_ang=cars[..., 6:9],
+            car_forward=cars[..., 9:12], car_up=cars[..., 12:15],
+            boost=cars[..., 15], on_ground=cars[..., 16], has_flip=cars[..., 17], is_demoed=cars[..., 18],
+            team=cars[..., 19], touched=cars[..., 20], supersonic=cars[..., 21],
+            pads=(pcd <= 0.0).float(),
+            has_jumped=cars[..., 22], has_double_jumped=cars[..., 23], has_flipped=cars[..., 24],
+            is_flipping=cars[..., 25], is_jumping=cars[..., 26],
+            air_time_since_jump=cars[..., 27], jump_time=cars[..., 28], flip_time=cars[..., 29],
+            handbrake_val=cars[..., 30], supersonic_time=cars[..., 31], boosting_time=cars[..., 32],
+            demo_respawn_timer=cars[..., 33], world_contact=cars[..., 34],
+            world_contact_normal=cars[..., 35:38], wheel_contacts_mask=cars[..., 38],
+            flip_rel_torque=cars[..., 39:41], last_jump=cars[..., 41],
+            pad_cooldowns=pcd)
+
+
 class Sim:
     """A batch of independent Soccar matches on the GPU (all 6 Psyonix hitbox presets supported).
 
@@ -160,7 +220,7 @@ class Sim:
     """
 
     def __init__(self, mesh_dir: str, n_sims: int, n_cars: int = 2, tick_skip: int = 8, seed: int = 0,
-                 device: str | torch.device = "cuda", body: int | str = "octane"):
+                 device: str | torch.device = "cuda", body: int | str = "octane", n_blue: int | None = None):
         self.lib = _get_lib()
         self.device = torch.device(device)
         if self.device.type != "cuda":
@@ -168,7 +228,16 @@ class Sim:
         if self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
         with torch.cuda.device(self.device):
-            self.handle = self.lib.esim_create(_arena(mesh_dir), n_sims, n_cars, tick_skip, seed & 0xFFFFFFFF)
+            if n_blue is not None:
+                if not hasattr(self.lib, "esim_create_asym"):
+                    raise RuntimeError("libeclipse_sim does not export esim_create_asym; rebuild after patching")
+                nb = int(n_blue)
+                no = int(n_cars) - nb
+                self.handle = self.lib.esim_create_asym(_arena(mesh_dir), n_sims, nb, no, tick_skip, seed & 0xFFFFFFFF)
+                self.n_blue = nb
+            else:
+                self.handle = self.lib.esim_create(_arena(mesh_dir), n_sims, n_cars, tick_skip, seed & 0xFFFFFFFF)
+                self.n_blue = int(n_cars) // 2
         _check(self.handle is not None)
         self.n_sims, self.n_cars, self.tick_skip = n_sims, n_cars, tick_skip
         self.body_id = _resolve_body(body)
@@ -177,13 +246,34 @@ class Sim:
         self.width = self.lib.esim_state_width(n_cars)
         self.state = torch.zeros(n_sims, self.width, device=self.device)
         self.goal = torch.zeros(n_sims, dtype=torch.int32, device=self.device)
+        self.ext_width = self.lib.esim_state_ext_width(n_cars)
+        self._ext_state: torch.Tensor | None = None
+        self._ext_view: StateExt | None = None
         self.controls = torch.zeros(n_sims, n_cars, CTL_W, device=self.device)
+        self._prev_controls: torch.Tensor | None = None
         self._mask = torch.zeros(n_sims, dtype=torch.uint8, device=self.device)
         self.final_state = torch.zeros_like(self.state)     # see transition()
         self.done = torch.zeros(n_sims, dtype=torch.uint8, device=self.device)
         self._state_view = State.from_tensor(self.state, n_cars)
         self._final_view = State.from_tensor(self.final_state, n_cars)
         self.export()
+
+    @property
+    def ext_state(self) -> torch.Tensor:
+        if self._ext_state is None:
+            self._ext_state = torch.zeros(self.n_sims, self.ext_width, device=self.device)
+            self._ext_view = StateExt.from_tensor(self._ext_state, self.n_cars)
+        return self._ext_state
+
+    @property
+    def prev_controls(self) -> torch.Tensor:
+        if self._prev_controls is None:
+            self._prev_controls = torch.zeros(self.n_sims, self.n_cars, CTL_W, device=self.device)
+        return self._prev_controls
+
+    def ext_view(self) -> StateExt:
+        _ = self.ext_state
+        return self._ext_view
 
     def _call(self, fn, *args):
         """Runs a library function on the GPU of this Sim, in PyTorch's current stream. Tensors become pointers."""
@@ -245,6 +335,60 @@ class Sim:
         out = torch.empty(self.n_sims, n_steps + 1, BALL_W, device=self.device)
         self._call(self.lib.esim_predict_ball, src, out, n_steps, tick_skip or self.tick_skip)
         return out
+
+    def set_state_ext(self, state: torch.Tensor, mask: torch.Tensor | None = None) -> StateExt:
+        """Write arbitrary extended states [n_sims, ext_width] into masked sims (or all if mask=None)."""
+        src = state.to(device=self.device, dtype=torch.float32).contiguous()
+        if src.shape != (self.n_sims, self.ext_width):
+            raise ValueError(f"Expected ext state shape {(self.n_sims, self.ext_width)}, got {tuple(src.shape)}")
+        self._call(self.lib.esim_set_state_ext, src, self._as_mask(mask))
+        return self.export_ext()
+
+    def step_latency(self, prev_controls: torch.Tensor, controls: torch.Tensor, latency: int = 1) -> torch.Tensor:
+        """Run `latency` ticks with prev_controls and `tick_skip - latency` ticks with controls in one CUDA graph."""
+        self.prev_controls.copy_(prev_controls)
+        self.controls.copy_(controls)
+        self._call(self.lib.esim_step_latency, self.prev_controls, self.controls, int(latency), self.goal)
+        return self.goal
+
+    def transition_latency(self, prev_controls: torch.Tensor, controls: torch.Tensor, latency: int = 1,
+                           max_ticks: int = 0, no_touch_ticks: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+        """Latency-aware training transition in a single CUDA graph."""
+        self.prev_controls.copy_(prev_controls)
+        self.controls.copy_(controls)
+        self._call(self.lib.esim_transition_latency, self.prev_controls, self.controls, int(latency),
+                   self.goal, self.done, self.final_state, self.state, int(max_ticks), int(no_touch_ticks))
+        return self.goal, self.done
+
+    def step_latency_freeze(self, prev_controls: torch.Tensor, controls: torch.Tensor,
+                            latency: int = 1) -> tuple[torch.Tensor, StateExt]:
+        """Run latency-aware step with FREEZE_ON_GOAL=true + fused export_ext in a single CUDA graph."""
+        self.prev_controls.copy_(prev_controls)
+        self.controls.copy_(controls)
+        buf = self.ext_state
+        self._call(self.lib.esim_step_latency_freeze, self.prev_controls, self.controls, int(latency),
+                   self.goal, buf)
+        return self.goal, self._ext_view
+
+    def predict_ball_live(self, out: torch.Tensor, n_steps: int, tick_skip: int | None = None,
+                          dirty_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Direct-from-SoA bounced ball prediction written into `out` [n_sims, n_steps, 6] (pos3 + vel3 in UU).
+
+        Unlike `predict_ball()`, which returns [n_sims, n_steps + 1, 9] including step 0 and angular velocity,
+        this writes only future steps 1..n_steps (position + velocity) without exporting state first.
+        If `dirty_mask` is provided (bool/uint8 [n_sims]), only masked arenas are recomputed and overwritten;
+        unmasked rows in `out` are left untouched.
+        """
+        if out.shape != (self.n_sims, n_steps, 6) or out.dtype != torch.float32 or not out.is_contiguous():
+            raise ValueError(f"Expected contiguous float32 out {(self.n_sims, n_steps, 6)}, got {tuple(out.shape)} {out.dtype}")
+        dm = None if dirty_mask is None else dirty_mask.to(device=self.device, dtype=torch.uint8).contiguous()
+        self._call(self.lib.esim_predict_ball_live, dm, out, int(n_steps), int(tick_skip or self.tick_skip))
+        return out
+
+    def export_ext(self) -> StateExt:
+        buf = self.ext_state
+        self._call(self.lib.esim_export_ext, buf)
+        return self._ext_view
 
     def export(self) -> State:
         self._call(self.lib.esim_export, self.state)
