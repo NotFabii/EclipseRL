@@ -251,10 +251,10 @@ is about 118 uu long):
 | Scenes | EclipseRL | RocketSim 2.2.1 |
 |---|---:|---:|
 | Driving, jumps, flips, landing | 0.08 | 3.33 |
-| Car and ball | 0.29 | 1.13 |
-| Ball alone | 0.65 | 0.65 |
-| Car on its roof | 1.00 | 21.01 |
-| Cars hitting cars | 0.32 | 22.28 |
+| Car and ball | 0.24 | 1.13 |
+| Ball alone | 0.15 | 0.65 |
+| Car on its roof | 0.87 | 21.01 |
+| Cars hitting cars | 0.21 | 22.28 |
 | Random controls | 0.30 | 15.55 |
 
 Contacts multiply small differences, so single scenes drift further apart, most of all when cars collide. The physics rules
@@ -328,8 +328,9 @@ tests/         pytest; set ECLIPSE_MESHES to the mesh folder to include the simu
 - The library has to be built again. Checkpoints from version 1 still load. `Sim.step()` is unchanged; `Env.steps` and
   `Env.max_steps` are gone, the simulator counts now.
 
-## License
+## License & Attribution
 
-Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Parts of `sim/core` reproduce RocketSim and RocketGPU
-behaviour (MIT) and contain altered ports of Bullet routines (zlib); see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Not affiliated with Psyonix or Epic Games.
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). If you build on EclipseRL's CUDA simulator, real-game
+physics findings, or 120 Hz recording datasets, please credit EclipseRL (`NotFabii`) — see [CITATION.cff](CITATION.cff).
+Parts of `sim/core` reproduce RocketSim and RocketGPU behaviour (MIT) and contain altered ports of Bullet routines
+(zlib); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Not affiliated with Psyonix or Epic Games.

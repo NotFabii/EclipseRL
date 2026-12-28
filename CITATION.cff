@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: EclipseRL
+message: >-
+  If you use EclipseRL, its CUDA physics simulator, its documented real-game
+  physics findings, or its 120 Hz recording datasets in your project or
+  research, please cite it using the metadata below.
+type: software
+authors:
+  - given-names: Fabian
+    alias: NotFabii
+repository-code: https://github.com/NotFabii/EclipseRL
+url: https://github.com/NotFabii/EclipseRL
+license: Apache-2.0
+version: 2.1.0
+date-released: 2026-12-28
+keywords:
+  - rocket-league
+  - reinforcement-learning
+  - cuda
+  - physics-simulation
+  - ppo

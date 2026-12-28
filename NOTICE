@@ -1,7 +1,12 @@
 EclipseRL
-Copyright 2026 The EclipseRL Authors
+Copyright 2026 Fabian (NotFabii) and The EclipseRL Authors
+https://github.com/NotFabii/EclipseRL
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Under Section 4(d) of the Apache License 2.0, any redistribution or derivative work must
+retain this NOTICE file. If you use EclipseRL's CUDA simulator, real-game physics rules,
+or recorded 120 Hz datasets (tests/data/real_game.npz, tests/data/real_demos.npz),
+please credit EclipseRL (NotFabii).
 
 It includes material derived from third-party software under other licenses:
 - RocketSim (MIT License, Copyright (c) 2022 ZealanL) and RocketGPU (MIT License, Copyright (c) 2026 Cosmic Skye):
