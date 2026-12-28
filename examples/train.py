@@ -25,6 +25,8 @@ def main():
     ap.add_argument("--tick-skip", type=int, default=8)
     ap.add_argument("--batch", type=int, default=100_000)
     ap.add_argument("--minibatch", type=int, default=12_500, help="samples per gradient step")
+    ap.add_argument("--shared-layers", type=int, default=0,
+                    help="hidden layers (of 3) that policy and critic use together: faster, see docs/training.md")
     ap.add_argument("--iterations", type=int, default=1_000_000)
     ap.add_argument("--out", default="runs/default")
     ap.add_argument("--save-every", type=int, default=100)
@@ -48,7 +50,7 @@ def main():
     torch.manual_seed(args.seed)
 
     modes = [int(m) for m in args.modes.split(",")]
-    cfg = PPOConfig(batch_size=args.batch, minibatch_size=args.minibatch)
+    cfg = PPOConfig(batch_size=args.batch, minibatch_size=args.minibatch, shared_layers=args.shared_layers)
 
     def make_envs(n_sims):
         return [Env(args.meshes, n_sims, team_size=m, tick_skip=args.tick_skip, no_touch_seconds=args.no_touch,

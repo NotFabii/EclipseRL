@@ -45,10 +45,10 @@ def packet(s, n, pad_order, frame=0):
               boost_pads=[NS(is_active=bool(s.pads[n, i] > 0)) for i in pad_order])
 
 
-@pytest.fixture()
-def bot_folder(tmp_path):
+@pytest.fixture(params=[0, 1, 2])
+def bot_folder(tmp_path, request):
     torch.manual_seed(5)
-    net = ActorCritic(165, 90, (64, 48))
+    net = ActorCritic(165, 90, (64, 48), shared_layers=request.param)
     torch.save({"net": net.state_dict(), "cfg": {"hidden": (64, 48)}}, tmp_path / "c.pt")
     return net, export_rlbot(str(tmp_path / "c.pt"), str(tmp_path / "bot"), name='My "Bot"')
 
@@ -69,7 +69,7 @@ def test_same_observation_and_action(meshes, bot_folder, team):
         obs, *_ = env.step(torch.randint(90, (env.n_agents,), device="cuda"))
     env.sim.state[:4, 9 + 18] = 1.0                                # some demolished cars
     obs = env.obs_builder(env.sim.view(), env.prev_action).cpu().numpy()
-    want = net.policy(torch.from_numpy(obs)).argmax(-1)
+    want = net.act(torch.from_numpy(obs), deterministic=True)[0]
     order = torch.randperm(34, generator=torch.Generator().manual_seed(1)).tolist()
     agent = load_agent(folder)
     agent.set_field(NS(boost_pads=[NS(location=xyz(PAD_POSITIONS[i])) for i in order]))
@@ -171,7 +171,7 @@ def test_bot_process_answers_rlbot(meshes, bot_folder):
 
         assert answer(1, flat.MatchPhase.Countdown) == [0.0] * 8
         obs = env.obs_builder(env.sim.view(), env.prev_action).cpu()
-        action = int(net.policy(obs[1]).argmax())
+        action = int(net.act(obs[1:2], deterministic=True)[0])
         assert answer(2, flat.MatchPhase.Kickoff) == env.actions.table[action].tolist()
         send(flat.DisconnectSignal())
         process.wait(20)

@@ -2,8 +2,8 @@
 import pytest
 import torch
 
-from eclipse_rl import DefaultReward, Env, OpponentPool, PPO, PPOConfig
-from eclipse_rl.ppo import RunningStd
+from eclipse_rl import DefaultObs, DefaultReward, Env, OpponentPool, PPO, PPOConfig
+from eclipse_rl.ppo import ActorCritic, RunningStd
 
 
 def test_running_std_equals_all_samples_at_once():
@@ -48,14 +48,15 @@ class PythonReward(DefaultReward):
     """Not marked as recordable, so step() runs as Python code."""
 
 
-@pytest.mark.parametrize("own_code", [False, True])
-def test_recorded_training_is_bit_identical(meshes, own_code):
+@pytest.mark.parametrize("own_code, shared", [(False, 0), (True, 0), (False, 1)])
+def test_recorded_training_is_bit_identical(meshes, own_code, shared):
     def train(graphs):
         torch.manual_seed(3)
         torch.cuda.manual_seed(3)
         envs = [Env(meshes, 256, team_size=t, seed=t, timeout_seconds=1.0, reward_fn=PythonReward() if own_code else None)
                 for t in (1, 2)]
-        cfg = PPOConfig(batch_size=9000, minibatch_size=4000, hidden=(64, 64), bootstrap_time_limit=True, cuda_graphs=graphs)
+        cfg = PPOConfig(batch_size=9000, minibatch_size=4000, hidden=(64, 64), shared_layers=shared, bootstrap_time_limit=True,
+                        cuda_graphs=graphs)
         ppo = PPO(envs, cfg, opponents=OpponentPool(0.2, save_every=2, swap_every=2))
         infos = []
         for i in range(8):
@@ -90,3 +91,58 @@ def test_checkpoint_continues_exactly(meshes, tmp_path):
         p.update()
         p.update()
     assert all(torch.equal(x, y) for x, y in zip(a.net.parameters(), b.net.parameters()))
+
+
+@pytest.mark.parametrize("shared", [0, 1, 2])
+def test_network_comes_back_from_its_weights(shared):
+    net = ActorCritic(20, 9, (16, 8), shared)
+    again = ActorCritic.from_weights(net.state_dict())
+    x = torch.randn(5, 20)
+    for a, b in zip(net.logits_and_value(x), again.logits_and_value(x)):
+        assert torch.equal(a, b)
+    assert len(net.shared) == 2 * shared
+
+
+@pytest.mark.parametrize("team", [1, 2, 3])
+def test_unused_inputs_are_exactly_the_empty_ones(meshes, team):
+    env = Env(meshes, 64, team_size=team, seed=2)
+    seen = env.reset().abs().amax(0)
+    for _ in range(60):
+        seen = torch.maximum(seen, env.step(torch.randint(90, (env.n_agents,), device="cuda"))[0].abs().amax(0))
+    slots = env.obs_size - env.obs_builder.CAR * 6                  # where the cars begin
+    zero = [i for i in (seen == 0).nonzero().flatten().tolist() if i >= slots and (i - slots) % 19 != 18]
+    assert zero == [i for i in env.unused_inputs if (i - slots) % 19 != 18]        # without is_demoed, which is rare
+    assert len(env.unused_inputs) == 19 * (6 - 2 * team)
+
+
+@pytest.mark.parametrize("shared", [0, 1])
+def test_leaving_out_unused_inputs_changes_nothing(meshes, shared):
+    env = Env(meshes, 64)
+    obs = env.reset()
+    for _ in range(20):
+        obs, *_ = env.step(torch.randint(90, (env.n_agents,), device="cuda"))
+    torch.manual_seed(0)
+    net = ActorCritic(env.obs_size, 90, (32, 32), shared).cuda()
+
+    def run(x):
+        net.zero_grad(set_to_none=True)
+        logits, val = net.logits_and_value(x)
+        (logits.square().sum() + val.sum()).backward()
+        return [logits, val] + [p.grad.clone() for p in net.parameters()]
+
+    whole = run(obs)
+    net.skip_inputs(env.unused_inputs)
+    small = net.compact(obs)
+    assert small.shape[1] == env.obs_size - 76
+    for a, b in zip(whole, run(small)):
+        assert torch.allclose(a, b, rtol=1e-4, atol=1e-4)
+
+
+def test_own_observations_keep_all_inputs(meshes):
+    class MyObs(DefaultObs):
+        def __call__(self, s, prev_action):
+            return super().__call__(s, prev_action) + 1.0
+
+    env = Env(meshes, 8, obs_builder=MyObs())
+    assert env.unused_inputs == []
+    assert PPO([env], PPOConfig(batch_size=64, hidden=(8,))).net.inputs is None

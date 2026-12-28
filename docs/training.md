@@ -163,6 +163,7 @@ observation builder is also called with a few selected matches, so it must not d
 | `ent_coef` | 0.01 | Reward for trying different actions |
 | `vf_coef`, `max_grad_norm` | 1.0, 0.5 | |
 | `hidden` | (256, 256, 256) | Layers of policy and critic each |
+| `shared_layers` | 0 | So many of the first hidden layers are used by both, see [Speed](#speed) |
 | `bootstrap_time_limit` | False | See above |
 | `cuda_graphs` | True | Records the training steps as CUDA graphs. Same results, much faster |
 | `use_amp` | True | BF16 on GPUs that support it |
@@ -277,8 +278,7 @@ from eclipse_rl.ppo import ActorCritic
 ppo.save("ckpt.pt")
 ck = torch.load("ckpt.pt")
 env = Env(MESHES, n_sims=64, team_size=1)
-net = ActorCritic(env.obs_size, env.actions.n, tuple(ck["cfg"]["hidden"])).cuda()
-net.load_state_dict(ck["net"])
+net = ActorCritic.from_weights(ck["net"]).cuda()
 
 obs = env.reset()
 with torch.no_grad():

@@ -53,8 +53,7 @@ def main():
     nets, steps = [], []
     for f in files:
         ck = torch.load(f, map_location="cuda")
-        nets.append(ActorCritic(env.obs_size, env.actions.n, tuple(ck["cfg"]["hidden"])).cuda())
-        nets[-1].load_state_dict(ck["net"])
+        nets.append(ActorCritic.from_weights(ck["net"]).cuda())
         steps.append(ck["steps"])
     goals = [[0] * len(files) for _ in files]
     for i in range(len(files)):
