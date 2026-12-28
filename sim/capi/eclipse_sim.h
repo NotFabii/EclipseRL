@@ -16,6 +16,14 @@
 //   pads:  34 values, 1 = available, 0 = on cooldown                          -> ESIM_PADS_W
 #define ESIM_BALL_W 9
 #define ESIM_CAR_W 22
+// Extended car state (for full RLBot/RocketSim observation parity and exact state replay):
+//   0..21:  identical to ESIM_CAR_W
+//   22: has_jumped, 23: has_double_jumped, 24: has_flipped, 25: is_flipping, 26: is_jumping,
+//   27: air_time_since_jump, 28: jump_time, 29: flip_time, 30: handbrake_val, 31: supersonic_time,
+//   32: boosting_time, 33: demo_respawn_timer, 34: world_contact, 35..37: world_contact_normal(3),
+//   38: wheel_contacts_mask(0..15), 39..40: flip_rel_torque(2), 41: last_jump
+//   pads_ext: 34 continuous cooldowns in seconds (0 = available)
+#define ESIM_CAR_EXT_W 42
 #define ESIM_PADS_W 34
 // Controls per car (floats): throttle steer pitch yaw roll jump boost handbrake
 #define ESIM_CTL_W 8
@@ -29,6 +37,8 @@ ESIM_API void esim_arena_free(void* arena);
 
 // n_cars = 2, 4 or 6 (cars 0..n/2-1 blue, the rest orange). tick_skip = physics ticks per step (120 Hz).
 ESIM_API void* esim_create(void* arena, int n_sims, int n_cars, int tick_skip, uint32_t seed);
+// Asymmetric mode: n_blue >= 1, n_orange >= 1, n_blue + n_orange <= 6 (cars 0..n_blue-1 blue, rest orange).
+ESIM_API void* esim_create_asym(void* arena, int n_sims, int n_blue, int n_orange, int tick_skip, uint32_t seed);
 ESIM_API void esim_free(void* env);
 ESIM_API int esim_state_width(int n_cars);
 
@@ -63,3 +73,20 @@ ESIM_API int esim_export(void* env, float* out, void* stream);
 ESIM_API int esim_set_body(void* env, int body_id);
 // Writes arbitrary states [n_sims][state_width] (same layout as esim_export) into sims where mask[i] != 0 (mask == NULL: all sims).
 ESIM_API int esim_set_state(void* env, const float* state_in, const uint8_t* mask, void* stream);
+// Extended state width/export/set (ESIM_BALL_W + n_cars * ESIM_CAR_EXT_W + ESIM_PADS_W).
+ESIM_API int esim_state_ext_width(int n_cars);
+ESIM_API int esim_export_ext(void* env, float* out, void* stream);
+ESIM_API int esim_set_state_ext(void* env, const float* state_in, const uint8_t* mask, void* stream);
+// Latency-aware step/transition: ticks t < latency use prev_controls, t >= latency use controls (single CUDA graph).
+ESIM_API int esim_step_latency(void* env, const float* prev_controls, const float* controls, int latency,
+                               int32_t* goal, void* stream);
+ESIM_API int esim_transition_latency(void* env, const float* prev_controls, const float* controls, int latency,
+                                     int32_t* goal, uint8_t* done, float* final_out, float* state_out,
+                                     int max_ticks, int no_touch_ticks, void* stream);
+// Latency-aware step with FREEZE_ON_GOAL=true (scored arenas freeze, no auto-reset) + fused export_ext in one CUDA graph.
+ESIM_API int esim_step_latency_freeze(void* env, const float* prev_controls, const float* controls, int latency,
+                                      int32_t* goal, float* ext_out, void* stream);
+// Direct-from-SoA ball trajectory prediction for arenas where dirty_mask == NULL or dirty_mask[i] != 0.
+// Writes pos(3), vel(3) in UU for steps 1..n_steps (each step = tick_skip ticks) to out [n_sims][n_steps][6].
+ESIM_API int esim_predict_ball_live(void* env, const uint8_t* dirty_mask, float* out,
+                                    int n_steps, int tick_skip, void* stream);

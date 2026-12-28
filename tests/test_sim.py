@@ -137,3 +137,173 @@ def test_equal_runs_are_bit_identical(meshes, team, n):
         for s in sims:
             s.transition(controls, max_ticks=3600)
         assert all(torch.equal(sims[0].final_state, s.final_state) and torch.equal(sims[0].state, s.state) for s in sims[1:])
+
+
+@pytest.mark.parametrize("n_blue, n_orange", [(1, 2), (1, 3), (2, 3)])
+def test_asymmetric_teams(meshes, n_blue, n_orange):
+    """Asymmetric M vs N arenas assign teams, spawn kickoffs, step, and reset properly."""
+    n_cars = n_blue + n_orange
+    sim = Sim(meshes, N, n_cars=n_cars, tick_skip=8, seed=7, n_blue=n_blue)
+    assert sim.n_blue == n_blue and sim.n_cars == n_cars
+    v = sim.view()
+    assert (v.team[:, :n_blue] == 0.0).all()
+    assert (v.team[:, n_blue:] == 1.0).all()
+    assert (v.car_pos[:, :n_blue, 1] < 0.0).all()
+    assert (v.car_pos[:, n_blue:, 1] > 0.0).all()
+
+    table, gen = LookupTableAction().table, torch.Generator("cuda").manual_seed(11)
+    for _ in range(25):
+        goal = sim.step(random_controls(sim, table, gen))
+        assert torch.isfinite(sim.export().car_pos).all()
+        assert ((goal >= 0) & (goal <= 2)).all()
+
+    half = torch.arange(N, device="cuda") < N // 2
+    v = sim.reset(half)
+    assert (v.team[:, :n_blue] == 0.0).all()
+    assert (v.team[:, n_blue:] == 1.0).all()
+    assert (v.car_pos[half, :n_blue, 1] < 0.0).all()
+    assert (v.car_pos[half, n_blue:, 1] > 0.0).all()
+
+
+def test_export_set_state_ext_roundtrip(meshes):
+    """Lazy allocation, fields 0..21 parity with export(), and bit-exact set_state_ext() round-trip."""
+    from eclipse_rl.sim import CAR_EXT_W, CAR_W
+
+    sim = Sim(meshes, N, 4, tick_skip=8, seed=5)
+    assert sim._ext_state is None and sim._prev_controls is None
+
+    table, gen = LookupTableAction().table, torch.Generator("cuda").manual_seed(19)
+    for _ in range(60):
+        sim.step(random_controls(sim, table, gen))
+
+    std = sim.export()
+    ext = sim.export_ext()
+    assert sim._ext_state is not None
+    assert torch.equal(sim.state[:, :9], sim.ext_state[:, :9])
+    for c in range(4):
+        s0 = 9 + c * CAR_W
+        e0 = 9 + c * CAR_EXT_W
+        assert torch.equal(sim.state[:, s0:s0 + CAR_W], sim.ext_state[:, e0:e0 + CAR_W])
+    assert torch.equal(std.pads, (ext.pad_cooldowns <= 0.0).float())
+    assert (ext.pad_cooldowns > 0.0).any() and (ext.has_jumped > 0.5).any()
+
+    snap = sim.ext_state.clone()
+    for _ in range(20):
+        sim.step(random_controls(sim, table, gen))
+
+    # Masked restore restores only selected half (touched bit offset 20 is cleared on restore; 1-ULP BT<->UU tolerance)
+    half = torch.arange(N, device="cuda") < N // 2
+    after_step = sim.export_ext().pad_cooldowns.clone()
+    restored = sim.set_state_ext(snap, half)
+    keep_cols = [c for c in range(sim.ext_width) if c not in {9 + k * CAR_EXT_W + 20 for k in range(4)}]
+    assert torch.allclose(sim.ext_state[half][:, keep_cols], snap[half][:, keep_cols], atol=1e-2, rtol=1e-5)
+    assert (restored.touched[half] == 0.0).all()
+    assert torch.equal(restored.pad_cooldowns[~half], after_step[~half])
+
+    # Full restore yields bit-identical subsequent steps between two sims restored from the same snapshot
+    ref = Sim(meshes, N, 4, tick_skip=8, seed=99)
+    sim.set_state_ext(snap)
+    ref.set_state_ext(snap)
+    assert torch.equal(sim.ext_state, ref.ext_state)
+    for _ in range(15):
+        ctl = random_controls(sim, table, gen)
+        g1 = sim.step(ctl)
+        g2 = ref.step(ctl)
+        assert torch.equal(g1, g2)
+        assert torch.equal(sim.export_ext().pad_cooldowns, ref.export_ext().pad_cooldowns)
+        assert torch.equal(sim.ext_state, ref.ext_state)
+
+
+@pytest.mark.parametrize("latency", [0, 1, 3, 8])
+def test_latency_apis_match_tick_by_tick(meshes, latency):
+    """step_latency(), transition_latency(), and step_latency_freeze() match tick-skip=1 stepping."""
+    ts = 8
+    ref = Sim(meshes, N, 2, tick_skip=1, seed=13)
+    s_step = Sim(meshes, N, 2, tick_skip=ts, seed=13)
+    s_trn = Sim(meshes, N, 2, tick_skip=ts, seed=13)
+    s_frz = Sim(meshes, N, 2, tick_skip=ts, seed=13)
+    s_frz_ref = Sim(meshes, N, 2, tick_skip=1, seed=13)
+
+    table, gen = LookupTableAction().table, torch.Generator("cuda").manual_seed(23)
+    prev = random_controls(s_step, table, gen)
+    # Warm up into active play so cars and ball are moving
+    for _ in range(12):
+        ctl = random_controls(s_step, table, gen)
+        s_step.step(ctl)
+        prev = ctl
+    ext_snap = s_step.export_ext()
+    _ = ext_snap
+    ext_buf = s_step.ext_state.clone()
+    ref.set_state_ext(ext_buf)
+    s_step.set_state_ext(ext_buf)
+    s_trn.set_state_ext(ext_buf)
+    s_frz.set_state_ext(ext_buf)
+    s_frz_ref.set_state_ext(ext_buf)
+
+    # Inject a guaranteed goal into sims 0..31 for freeze verification
+    shoot(s_frz, slice(0, 32), 1.0)
+    shoot(s_frz_ref, slice(0, 32), 1.0)
+
+    active = torch.ones(N, dtype=torch.bool, device="cuda")
+    for _ in range(6):
+        cur = random_controls(s_step, table, gen)
+        g_ref = torch.zeros(N, dtype=torch.int32, device="cuda")
+        for t in range(ts):
+            gt = ref.step(prev if t < latency else cur)
+            g_ref = torch.where((g_ref == 0) & (gt > 0), gt, g_ref)
+        ref_state = ref.export().pads
+        _ = ref_state
+
+        g_step = s_step.step_latency(prev, cur, latency=latency)
+        s_step.export()
+        g_trn, done_trn = s_trn.transition_latency(prev, cur, latency=latency)
+
+        assert torch.equal(g_step[active], g_ref[active])
+        assert torch.equal(g_trn[active], g_ref[active])
+        assert torch.equal(done_trn[active], (g_ref[active] > 0).to(torch.uint8))
+        active &= g_ref == 0
+        assert torch.equal(s_step.state[active], ref.state[active])
+        assert torch.equal(s_trn.state[active], ref.state[active])
+        prev = cur
+
+    # Freeze check on injected blue goals (sims 0..31): ball stays past goal line (no auto-reset)
+    zero = torch.zeros_like(s_frz.controls)
+    for _ in range(3):
+        g_frz, ext_frz = s_frz.step_latency_freeze(zero, zero, latency=latency)
+        g_frz_ref = torch.zeros(N, dtype=torch.int32, device="cuda")
+        for t in range(ts):
+            gt = s_frz_ref.step(zero)
+            g_frz_ref = torch.where((g_frz_ref == 0) & (gt > 0), gt, g_frz_ref)
+        if g_frz[:32].any():
+            break
+    assert (g_frz[:32] == 1).all()
+    assert (ext_frz.ball_pos[:32, 1] > 5120.0).all()
+    # Non-scored sims match tick-by-tick reference
+    ok_frz = g_frz_ref == 0
+    s_frz_ref.export_ext()
+    assert torch.equal(ext_frz.ball_pos[ok_frz], s_frz_ref.ext_view().ball_pos[ok_frz])
+    assert torch.equal(ext_frz.car_pos[ok_frz], s_frz_ref.ext_view().car_pos[ok_frz])
+
+
+def test_predict_ball_live_matches_predict_ball(meshes):
+    """predict_ball_live() matches predict_ball()[:, 1:, :6] and respects dirty_mask."""
+    sim = Sim(meshes, N, 2, tick_skip=8, seed=17)
+    gen = torch.Generator("cuda").manual_seed(29)
+    s = sim.state.clone()
+    u = torch.rand(N, 9, device="cuda", generator=gen) * 2 - 1
+    s[:, 0:9] = u * torch.tensor([2500, 3500, 0, 1500, 1500, 800, 3, 3, 3], device="cuda")
+    s[:, 2] = 900 + 600 * u[:, 2]
+    sim.set_state(s)
+
+    n_steps = 12
+    ref = sim.predict_ball(n_steps, tick_skip=8)[:, 1:, :6]
+    out = torch.empty((N, n_steps, 6), device="cuda", dtype=torch.float32)
+    sim.predict_ball_live(out, n_steps=n_steps, tick_skip=8)
+    assert (out - ref).abs().max().item() < 1e-2
+
+    # Selective dirty_mask leaves unmasked sentinel rows untouched
+    out_masked = torch.full((N, n_steps, 6), -999.0, device="cuda", dtype=torch.float32)
+    dirty = torch.arange(N, device="cuda") % 2 == 0
+    sim.predict_ball_live(out_masked, n_steps=n_steps, tick_skip=8, dirty_mask=dirty)
+    assert (out_masked[dirty] - ref[dirty]).abs().max().item() < 1e-2
+    assert (out_masked[~dirty] == -999.0).all()
