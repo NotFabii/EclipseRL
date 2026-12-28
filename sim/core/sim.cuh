@@ -67,7 +67,12 @@ ESIM_HD void simTick1K(const ArenaView& A, SimState1& s, const Controls* ctl, co
 {
     const float erpDt = simErpDt(s.tick);
     ESIM_PMARK(-1);
-    for (int c = 0; c < s.nCars; c++) carPreTick(A, s.cars[c], ctl[c], K, erpDt, &s.ball, s.cars, s.nCars, c);
+    V3 startVel[MAX_CARS_SIM];
+    for (int c = 0; c < s.nCars; c++) startVel[c] = s.cars[c].vel;
+    for (int c = 0; c < s.nCars; c++) {
+        carPreTick(A, s.cars[c], ctl[c], K, erpDt, &s.ball, s.cars, s.nCars, c);
+        s.cars[c].vel0 = startVel[c];
+    }
     ESIM_PMARK(1);   // carPreTick: remainder (boost, free integration, etc.)
     simTickRest(A, s, ctl, K);
 }

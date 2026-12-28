@@ -43,6 +43,7 @@ constexpr float BOOST_MAX = 100.f, BOOST_USED_PER_SECOND = 33.3f, BOOST_MIN_TIME
 constexpr float BOOST_ACCEL = 2975.f / 3.f;   // in the air the throttle adds 200 / 3
 constexpr float SUPERSONIC_START_SPEED = 2200.f, SUPERSONIC_MAINTAIN_MIN_SPEED = SUPERSONIC_START_SPEED - 100.f;
 constexpr float SUPERSONIC_MAINTAIN_MAX_TIME = 1.f;
+constexpr float DEMO_RESPAWN_TIME = 3.f;
 constexpr float POWERSLIDE_RISE_RATE = 5.f, POWERSLIDE_FALL_RATE = 2.f;
 constexpr float THROTTLE_TORQUE_AMOUNT = CAR_MASS_BT * 400.f;
 constexpr float BRAKE_TORQUE_AMOUNT = 10500.f * 0.25f; // = 2625.f = 180 * (14.25 + 1/3)
@@ -386,18 +387,19 @@ ESIM_HD bool raySphere(V3 from, V3 to, V3 center, float radius, float& hitFrac, 
     return true;
 }
 
-// Ray against OBB (other car hitbox) for wheel-on-car contacts
-ESIM_HD bool rayObb(V3 from, V3 to, V3 boxOrig, const M3& boxRot, V3 halfExt, float& hitFrac, V3& nOut)
+// Ray against Bullet rounded OBB (halfImpl + sphere margin) for wheel-on-car contacts.
+// Matches Bullet btBoxShape rayTest (rounded corners/edges of radius `margin`), with zero overhead on misses and flat-face hits.
+ESIM_HD bool rayObb(V3 from, V3 to, V3 boxOrig, const M3& boxRot, V3 halfImpl, float margin, float& hitFrac, V3& nOut)
 {
     const V3 lf = mulT(boxRot, from - boxOrig);
     const V3 lt = mulT(boxRot, to - boxOrig);
     const V3 ld = lt - lf;
+    const float h[3] = {halfImpl.x + margin, halfImpl.y + margin, halfImpl.z + margin};
+    const float f[3] = {lf.x, lf.y, lf.z};
+    const float d[3] = {ld.x, ld.y, ld.z};
     float tmin = 0.f, tmax = hitFrac;
     int hitAxis = -1;
     float hitSign = 1.f;
-    const float f[3] = {lf.x, lf.y, lf.z};
-    const float d[3] = {ld.x, ld.y, ld.z};
-    const float h[3] = {halfExt.x, halfExt.y, halfExt.z};
     for (int a = 0; a < 3; a++) {
         if (fabsf(d[a]) < 1e-9f) {
             if (f[a] < -h[a] || f[a] > h[a]) return false;
@@ -412,11 +414,46 @@ ESIM_HD bool rayObb(V3 from, V3 to, V3 boxOrig, const M3& boxRot, V3 halfExt, fl
             if (tmin > tmax) return false;
         }
     }
-    if (hitAxis < 0 || !(tmin < hitFrac)) return false;
-    const V3 ln = hitAxis == 0 ? v3(hitSign, 0.f, 0.f) : (hitAxis == 1 ? v3(0.f, hitSign, 0.f) : v3(0.f, 0.f, hitSign));
-    hitFrac = tmin;
-    nOut = mul(boxRot, ln);
-    return true;
+    if (!(tmin < hitFrac)) return false;
+    // Check if outer-box hit lies on a flat face interior (or ray origin is already inside the rounded box)
+    const V3 p0 = lf + ld * tmin;
+    const float ox = fmaxf(fabsf(p0.x) - halfImpl.x, 0.f);
+    const float oy = fmaxf(fabsf(p0.y) - halfImpl.y, 0.f);
+    const float oz = fmaxf(fabsf(p0.z) - halfImpl.z, 0.f);
+    const float sd0 = sqrtf(ox * ox + oy * oy + oz * oz) - margin;
+    if (sd0 <= 1e-5f) {
+        if (hitAxis < 0) return false;
+        const V3 ln = hitAxis == 0 ? v3(hitSign, 0.f, 0.f) : (hitAxis == 1 ? v3(0.f, hitSign, 0.f) : v3(0.f, 0.f, hitSign));
+        hitFrac = tmin;
+        nOut = mul(boxRot, ln);
+        return true;
+    }
+    // Hit lies in the 0.04 BT rounded edge/corner bevel: exact sphere-trace to SDF == 0
+    const float rayL = len(ld);
+    if (rayL <= 1e-9f) return false;
+    const float invRayL = 1.f / rayL;
+    float t = tmin;
+    const float tLim = fminf(tmax, hitFrac);
+    for (int it = 0; it < 16; it++) {
+        const V3 p = lf + ld * t;
+        const float ex = fmaxf(fabsf(p.x) - halfImpl.x, 0.f);
+        const float ey = fmaxf(fabsf(p.y) - halfImpl.y, 0.f);
+        const float ez = fmaxf(fabsf(p.z) - halfImpl.z, 0.f);
+        const float eLen = sqrtf(ex * ex + ey * ey + ez * ez);
+        const float sd = eLen - margin;
+        if (sd <= 1e-5f) {
+            if (!(t < hitFrac)) return false;
+            const V3 g = v3(p.x >= 0.f ? ex : -ex, p.y >= 0.f ? ey : -ey, p.z >= 0.f ? ez : -ez);
+            const V3 ln = eLen > 1e-7f ? (g * (1.f / eLen))
+                                       : (hitAxis == 0 ? v3(hitSign, 0.f, 0.f) : (hitAxis == 1 ? v3(0.f, hitSign, 0.f) : v3(0.f, 0.f, hitSign)));
+            hitFrac = t;
+            nOut = mul(boxRot, ln);
+            return true;
+        }
+        t += sd * invRayL;
+        if (t > tLim) return false;
+    }
+    return false;
 }
 
 // ---------------- Wheel data of one tick (btWheelInfoRL, not persistent) ----------------
@@ -491,7 +528,7 @@ ESIM_HD void wheelRay(const ArenaView& A, const CarState& c, const CarConst& k, 
             const V3 oOrig = mul(cars[oc].rot, k.hitboxOfs) + cars[oc].pos;
             float cf = frac;
             V3 cn = zero3();
-            if (rayObb(source, target, oOrig, cars[oc].rot, k.halfExt, cf, cn)) {
+            if (rayObb(source, target, oOrig, cars[oc].rot, k.halfImpl, k.margin, cf, cn)) {
                 frac = cf;
                 const float s = 1.f - cf;
                 hp = v3(s * source.x + cf * target.x, s * source.y + cf * target.y, s * source.z + cf * target.z);
@@ -1012,12 +1049,14 @@ ESIM_HD void carPostTick(CarState& c, const Controls& ctl)
     const float dt = TICK_DT;
     const V3 vUU = c.vel * BT_TO_UU;
     const float s2 = len2(vUU);
-    if (c.isSupersonic && c.supersonicTime < SUPERSONIC_MAINTAIN_MAX_TIME)
-        c.isSupersonic = s2 >= SUPERSONIC_MAINTAIN_MIN_SPEED * SUPERSONIC_MAINTAIN_MIN_SPEED;
-    else
-        c.isSupersonic = s2 >= SUPERSONIC_START_SPEED * SUPERSONIC_START_SPEED;
-    if (c.isSupersonic) c.supersonicTime += dt;
-    else c.supersonicTime = 0;
+    // Measured in the game (docs/accuracy.md): the second of grace begins when the car drops below the start speed, no matter
+    // for how long it was supersonic before. RocketSim counts from the moment it became supersonic.
+    if (s2 >= SUPERSONIC_START_SPEED * SUPERSONIC_START_SPEED) { c.isSupersonic = 1; c.supersonicTime = 0; }
+    else {
+        c.isSupersonic = c.isSupersonic && c.supersonicTime < SUPERSONIC_MAINTAIN_MAX_TIME
+                         && s2 >= SUPERSONIC_MAINTAIN_MIN_SPEED * SUPERSONIC_MAINTAIN_MIN_SPEED;
+        c.supersonicTime = c.isSupersonic ? c.supersonicTime + dt : 0.f;
+    }
     if (c.bumpCooldown > 0) { const float t = c.bumpCooldown - dt; c.bumpCooldown = t > 0 ? t : 0; }
     c.lastJump = ctl.jump;
 }

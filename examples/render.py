@@ -17,7 +17,7 @@ import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
-from eclipse_rl import Env, PPOConfig  # noqa: E402
+from eclipse_rl import Env  # noqa: E402
 from eclipse_rl.ppo import ActorCritic  # noqa: E402
 from eclipse_rl.sim import PAD_POSITIONS  # noqa: E402
 
@@ -50,8 +50,7 @@ def simulate(args):
     """Plays all matches; returns one tensor per quantity with the frames in the first dimension."""
     ck = torch.load(args.ckpt, map_location=DEV)
     env = Env(args.meshes, args.cols * args.rows, team_size=args.team, tick_skip=1, seed=args.seed)
-    net = ActorCritic(env.obs_size, env.actions.n, tuple(ck["cfg"].get("hidden", PPOConfig.hidden))).to(DEV)
-    net.load_state_dict(ck["net"])
+    net = ActorCritic.from_weights(ck["net"]).to(DEV)
     torch.manual_seed(args.seed)
     obs, warm = env.reset(), int(args.warmup * 120)
     out, scored = [], torch.zeros(env.n_sims, dtype=torch.long, device=DEV)

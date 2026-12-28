@@ -108,6 +108,12 @@ class DefaultObs:
     def size(self, n_actions_dims: int = 8) -> int:
         return 9 + n_actions_dims + 34 + self.CAR * (2 * self.max_team)
 
+    def unused_inputs(self, n_cars: int) -> list[int]:
+        """Inputs that are always zero with n_cars cars in a match."""
+        empty = (self._get_order(n_cars)[0] == 2 * n_cars).all(0).nonzero().flatten().tolist()
+        first = self.size() - self.CAR * 2 * self.max_team
+        return [first + self.CAR * slot + i for slot in empty for i in range(self.CAR)]
+
     def _get_order(self, C: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Precompute [C, 2 * max_team] gather index into [2*C + 1] (0..C-1 blue view, C..2C-1 orange view, 2C zero)."""
         if C not in self._order_cache:
@@ -255,6 +261,17 @@ class Env:
     @property
     def obs_size(self) -> int:
         return self.obs_builder.size()
+
+    @property
+    def unused_inputs(self) -> list[int]:
+        """Inputs that are always zero in this env. The learner leaves them out, which saves time but changes nothing.
+
+        An own observation class can define unused_inputs(n_cars), too. Inheriting it from DefaultObs is not enough,
+        because the class may put something else there.
+        """
+        if "unused_inputs" not in vars(type(self.obs_builder)):
+            return []
+        return self.obs_builder.unused_inputs(self.n_cars)
 
     @property
     def can_truncate(self) -> bool:

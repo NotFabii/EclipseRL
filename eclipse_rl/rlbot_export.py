@@ -24,8 +24,9 @@ def export_rlbot(checkpoint: str, folder: str, name: str = "EclipseRL", tick_ski
     import numpy as np
 
     net = torch.load(checkpoint, map_location="cpu")["net"]
-    layers = sorted({int(k.split(".")[1]) for k in net if k.startswith("policy.")})
-    weights = [net[f"policy.{i}.weight"].float().numpy() for i in layers]
+    layers = [k[:-len(".weight")] for part in ("shared.", "policy.") for k in net
+              if k.startswith(part) and k.endswith(".weight")]
+    weights = [net[f"{k}.weight"].float().numpy() for k in layers]
     table = LookupTableAction("cpu").table.numpy()
     n_obs, n_actions = weights[0].shape[1], weights[-1].shape[0]
     team = next((t for t in range(1, 33) if DefaultObs(t, "cpu").size() == n_obs), None)
@@ -36,7 +37,7 @@ def export_rlbot(checkpoint: str, folder: str, name: str = "EclipseRL", tick_ski
     for f in ("agent.py", "bot.py", "loadout.toml", "requirements.txt"):
         shutil.copyfile(os.path.join(TEMPLATE, f), os.path.join(folder, f))
     arrays = {f"weight{i}": w for i, w in enumerate(weights)}
-    arrays.update({f"bias{i}": net[f"policy.{k}.bias"].float().numpy() for i, k in enumerate(layers)})
+    arrays.update({f"bias{i}": net[f"{k}.bias"].float().numpy() for i, k in enumerate(layers)})
     np.savez(os.path.join(folder, "policy.npz"), actions=table, pads=PAD_POSITIONS.numpy(), **arrays)
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "bot"
     agent_id = f"eclipserl/{slug}"

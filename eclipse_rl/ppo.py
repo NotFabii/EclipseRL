@@ -34,28 +34,73 @@ class PPOConfig:
     vf_coef: float = 1.0
     max_grad_norm: float = 0.5
     hidden: tuple = (256, 256, 256)
+    shared_layers: int = 0             # so many of the first hidden layers are used by policy and critic together: faster
     bootstrap_time_limit: bool = False # count the value of the final state when a time limit ends an episode
     cuda_graphs: bool = True           # record the training steps as CUDA graphs: same results, much faster
     use_amp: bool = True               # BF16 autocast on Ampere/Ada/Blackwell Tensor Cores
 
 
-def mlp(n_in: int, n_out: int, hidden: tuple) -> nn.Sequential:
+def mlp(n_in: int, n_out: int | None, hidden: tuple) -> nn.Sequential:
+    """n_out=None: without an output layer."""
     layers, d = [], n_in
     for h in hidden:
         layers += [nn.Linear(d, h), nn.ReLU(inplace=True)]
         d = h
-    layers.append(nn.Linear(d, n_out))
+    if n_out is not None:
+        layers.append(nn.Linear(d, n_out))
     return nn.Sequential(*layers)
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, obs_size: int, n_actions: int, hidden: tuple):
+    """Policy and critic. The first `shared_layers` hidden layers belong to both, `shared` is empty by default."""
+
+    def __init__(self, obs_size: int, n_actions: int, hidden: tuple, shared_layers: int = 0):
         super().__init__()
-        self.policy = mlp(obs_size, n_actions, hidden)
-        self.critic = mlp(obs_size, 1, hidden)
+        if not 0 <= shared_layers <= len(hidden):
+            raise ValueError(f"shared_layers must be between 0 and {len(hidden)}, the number of hidden layers")
+        self.obs_size = obs_size
+        self.shared = mlp(obs_size, None, hidden[:shared_layers])
+        n_in = hidden[shared_layers - 1] if shared_layers else obs_size
+        self.policy = mlp(n_in, n_actions, hidden[shared_layers:])
+        self.critic = mlp(n_in, 1, hidden[shared_layers:])
+        self.register_buffer("inputs", None, persistent=False)
+
+    @classmethod
+    def from_weights(cls, weights: dict) -> ActorCritic:
+        """The network a checkpoint's "net" belongs to, with these weights."""
+        sizes = {part: [w.shape for k, w in weights.items() if k.startswith(part) and k.endswith("weight")]
+                 for part in ("shared", "policy")}
+        layers = sizes["shared"] + sizes["policy"]
+        net = cls(layers[0][1], layers[-1][0], tuple(s[0] for s in layers[:-1]), len(sizes["shared"]))
+        net.load_state_dict(weights)
+        return net
+
+    def skip_inputs(self, unused):
+        """Inputs that are always zero. They stay in the network, but compact() can leave them out of observations."""
+        keep = sorted(set(range(self.obs_size)) - set(unused))
+        self.inputs = torch.tensor(keep, device=next(self.parameters()).device) if len(keep) < self.obs_size else None
+
+    def compact(self, obs: torch.Tensor) -> torch.Tensor:
+        """obs without the unused inputs. All methods take whole and compact observations."""
+        return obs if self.inputs is None else obs.index_select(-1, self.inputs)
+
+    def _run(self, net: nn.Sequential, x: torch.Tensor, first: bool) -> torch.Tensor:
+        if not first or x.shape[-1] == self.obs_size:
+            return net(x)
+        layers = list(net)
+        x = F.linear(x, layers[0].weight.index_select(1, self.inputs), layers[0].bias)
+        for layer in layers[1:]:
+            x = layer(x)
+        return x
+
+    def logits_and_value(self, obs: torch.Tensor, policy: bool = True, critic: bool = True):
+        both = len(self.shared) > 0
+        x = self._run(self.shared, obs, True) if both else obs
+        return (self._run(self.policy, x, not both).float() if policy else None,
+                self._run(self.critic, x, not both).float().squeeze(-1) if critic else None)
 
     def act(self, obs: torch.Tensor, deterministic: bool = False):
-        logits = self.policy(obs).float()
+        logits, _ = self.logits_and_value(obs, critic=False)
         if deterministic:
             a = logits.argmax(-1)
         else:
@@ -64,8 +109,7 @@ class ActorCritic(nn.Module):
         return a, logp
 
     def act_and_value(self, obs: torch.Tensor, deterministic: bool = False):
-        logits = self.policy(obs).float()
-        val = self.critic(obs).float().squeeze(-1)
+        logits, val = self.logits_and_value(obs)
         if deterministic:
             a = logits.argmax(-1)
         else:
@@ -74,7 +118,7 @@ class ActorCritic(nn.Module):
         return a, logp, val
 
     def value(self, obs: torch.Tensor) -> torch.Tensor:
-        return self.critic(obs).float().squeeze(-1)
+        return self.logits_and_value(obs, policy=False)[1]
 
 
 class RunningStd:
@@ -147,7 +191,8 @@ class PPO:
         self.dist = dist or Distributed()
         obs_size, n_actions = envs[0].obs_size, envs[0].actions.n
         assert all(e.obs_size == obs_size and e.actions.n == n_actions for e in envs)
-        self.net = ActorCritic(obs_size, n_actions, cfg.hidden).to(self.device)
+        self.net = ActorCritic(obs_size, n_actions, cfg.hidden, cfg.shared_layers).to(self.device)
+        self.net.skip_inputs(set.intersection(*(set(getattr(e, "unused_inputs", ())) for e in envs)))
         self.dist.broadcast_model(self.net)
         if self.dist.enabled:                       # same network, but different actions in every process
             torch.manual_seed((torch.initial_seed() + 7919 * self.dist.rank) % 2**63)
@@ -180,7 +225,8 @@ class PPO:
         # update can use them without copying.
         T, dev = self.horizon, self.device
         n = self.agent_steps
-        self._all = {"obs": torch.empty(n, obs_size, device=dev), "act": torch.empty(n, dtype=torch.long, device=dev),
+        n_in = obs_size if self.net.inputs is None else len(self.net.inputs)
+        self._all = {"obs": torch.empty(n, n_in, device=dev), "act": torch.empty(n, dtype=torch.long, device=dev),
                      **{k: torch.empty(n, device=dev) for k in ("logp", "rew", "done", "boot", "adv", "ret")}}
         self._bufs, first = [], 0
         for A in self.n_learning:
@@ -232,7 +278,7 @@ class PPO:
     def _act(self, k: int):
         """Actions of the learning agents of env k, and the inputs of the later update."""
         b, split = self._bufs[k], self._split[k]
-        obs = self.obs[k][split[0]] if split else self.obs[k]
+        obs = self.net.compact(self.obs[k][split[0]] if split else self.obs[k])
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.amp_enabled, cache_enabled=False):
             out = self.net.act_and_value(obs)
         for now, x in zip(self._now[k], out):
@@ -354,8 +400,7 @@ class PPO:
         clip, vf_coef, ent_coef, _ = self._hyper.unbind()
         obs, act, logp_old, adv, ret = (d[k].index_select(0, idx) for k in ("obs", "act", "logp", "adv", "ret"))
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.amp_enabled, cache_enabled=False):
-            logits = self.net.policy(obs).float()
-            val = self.net.critic(obs).float().squeeze(-1)
+            logits, val = self.net.logits_and_value(obs)
         logp_all = F.log_softmax(logits, -1)
         logp = logp_all.gather(-1, act[:, None]).squeeze(-1)
         entropy = -(logp_all.exp() * logp_all).sum(-1).mean()

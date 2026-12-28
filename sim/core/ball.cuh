@@ -19,7 +19,7 @@ constexpr float BALL_R_BT = BALL_RADIUS * UU_TO_BT;
 constexpr float BALL_INV_MASS = 1.f / BALL_MASS_BT;
 constexpr float BALL_INV_I = 1.f / (0.4f * BALL_MASS_BT * BALL_R_BT * BALL_R_BT);  // solid sphere 2/5 m r^2
 // Source: Bullet manifold threshold = 0.02 * getAngularMotionDisc(); RocketSim (btCollisionShape.cpp,
-// getBoundingSphere) sets radius = r + 0.08 BT, center = 0 for spheres -> disc = r + 0.08 (measured: 1.905 uu).
+// getBoundingSphere) sets radius = r + 0.08 BT, center = 0 for spheres -> disc = r + 0.08 (measured: 1.905 uu > BALL_REST_Z - R = 1.900 uu).
 constexpr float BALL_CONTACT_THR = CONTACT_BREAKING_FRAC * (BALL_R_BT + 0.08f);
 
 // Bullet btPlaneSpace1: two tangents to n
@@ -85,7 +85,7 @@ ESIM_HD bool ballWorldRows(const BallState& b, const Manifold* man, V3 v, V3 vEx
     }
     if (count == 0) return false;
     const float cnt = (float)count;
-    const V3 n = nSum * (1.f / cnt);   // btVector3 operator/ multiplies by the reciprocal
+    const V3 n = safeNormalized(nSum);
     const float dist = dSum / cnt;
     nAvg = n; distAvg = dist;
     const V3 rel = n * -dist;
@@ -229,8 +229,12 @@ ESIM_HD void ballTickAlone(const ArenaView& A, BallState& b)
         ballTickSafeInterior(b);
         return;
     }
-    b.sleeping = isZero(b.vel) && isZero(b.ang) && (b.pos.z <= (BALL_REST_Z + 1.f) * UU_TO_BT);
-    if (b.sleeping) return;
+    if (isZero(b.vel) && isZero(b.ang)) {
+        if (b.pos.z <= (BALL_REST_Z + 1.f) * UU_TO_BT) { b.sleeping = 1; return; }
+        Manifold man[BALL_MANIFOLDS];
+        if (ballArenaContacts(A, man, b.pos, identity3(), BALL_R_BT, BALL_CONTACT_THR)) { b.sleeping = 1; return; }
+    }
+    b.sleeping = 0;
     b.vel *= powf(1.f - BALL_DRAG, TICK_DT);
     const V3 ext = v3(0.f, 0.f, GRAVITY_Z * UU_TO_BT * TICK_DT);
     ballTickArenaContact(A, b, ext);

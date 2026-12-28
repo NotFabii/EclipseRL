@@ -332,18 +332,22 @@ ESIM_HD void ballOnHit(BallState& b, CarState& c, int tick)
 }
 
 
-// RocketSim Arena::_BtCallback_OnCarCarCollision (both directions).
+// RocketSim Arena::_BtCallback_OnCarCarCollision (both directions), using post-solver contact geometry. Unlike RocketSim,
+// both directions are judged before anything happens: two supersonic cars demolish each other (measured in the game), and
+// the order of the cars does not matter.
 // RocketSim defaults: DemoMode NORMAL (demo only when supersonic), no team demos, bumpForceScale 1, cooldown 0.25 s.
-ESIM_HD void carCarCallback(CarState* cars, int a, int b)
+ESIM_HD void carCarCallback(CarState* cars, int a, int b, const CarConst& K, V3 nFromBtoA, V3 relA, V3 relB)
 {
     auto vdot = [](V3 p, V3 q) { return ((p.x * q.x + p.y * q.y) + p.z * q.z) + 0.f; };
     auto vnorm = [&](V3 v) { const float l2 = vdot(v, v); const float l = l2 > 0.f ? sqrtf(l2) : 0.f;
                              return l > 1.1920929e-7f * 1.1920929e-7f ? divc(v, l) : v3(0, 0, 0); };
+    if (cars[a].isDemoed || cars[b].isDemoed) return;
+    constexpr float COS45 = 0.70710678f;
+    bool hits[2] = {false, false}, demolishes[2] = {false, false};
     for (int i = 0; i < 2; i++) {
-        const int c1 = i ? b : a, c2 = i ? a : b;
-        CarState& s1 = cars[c1];
-        CarState& s2 = cars[c2];
-        if (s1.isDemoed || s2.isDemoed) return;
+        const int c2 = i ? a : b;
+        const CarState& s1 = cars[i ? b : a];
+        const CarState& s2 = cars[c2];
         if (s1.bumpOther == c2 && s1.bumpCooldown > 0.f) continue;
         const V3 p1 = s1.pos * BT_TO_UU, p2 = s2.pos * BT_TO_UU, v1 = s1.vel0 * BT_TO_UU, v2 = s2.vel0 * BT_TO_UU;
         const V3 dp = p2 - p1;
@@ -351,16 +355,38 @@ ESIM_HD void carCarCallback(CarState* cars, int a, int b)
         const V3 velDir = vnorm(v1), dirTo = vnorm(dp);
         const float towards = vdot(v1, dirTo), away = vdot(v2, velDir);
         if (!(towards > away)) continue;
-        // Measured in the game (about 160 contacts, docs/accuracy.md): the victim has to be ahead of the attacker, further when it is
-        // above or below, and the attacker has to move forwards. Where the bodies touch does not matter.
-        const float up = vdot(col2(s1.rot), dp);
-        if (!(vdot(col0(s1.rot), v1) > 0.f) || !(vdot(col0(s1.rot), dp) - (up > 0.f ? 0.2f * up : -up) > 40.f)) continue;
-        bool isDemo = s1.isSupersonic != 0;
-        if (isDemo) isDemo = s1.team != s2.team;
-        if (isDemo) {
+        const V3 fwd1 = col0(s1.rot), up1 = col2(s1.rot);
+        const V3 nIntoV = i ? nFromBtoA : -nFromBtoA;
+        const float nLocX = vdot(fwd1, nIntoV);
+        const float nLocZ = vdot(up1, nIntoV);
+        const V3 vrDir = vnorm(v1 - v2);
+        const float fwdVr = vdot(fwd1, vrDir);
+        // Forward motion check: attacker moving forward, OR oncoming car slamming into attacker's front bumper (<45 deg normal)
+        const bool fwdMove = (vdot(fwd1, v1) > 0.f) || (nLocX > COS45 && fwdVr > 0.f);
+        if (!fwdMove) continue;
+        // Reject roof-face grazes where relative approach is outside the 45 deg forward cone
+        if (nLocZ > 0.8f && fwdVr < COS45) continue;
+        // Victim ahead of attacker; use belly penalty only when contact is on the lower/belly half of the hitbox
+        const V3 relSelf = i ? relB : relA;
+        const float cpHbZ = (vdot(up1, relSelf) - K.hitboxOfs.z) * BT_TO_UU;
+        const float up = vdot(up1, dp);
+        const bool nonBellyBumper = (cpHbZ > 0.f) && (fabsf(nLocZ) < COS45);
+        const float zPen = (up > 0.f || nonBellyBumper) ? (0.2f * fabsf(up)) : (-up);
+        if (!(vdot(fwd1, dp) - zPen > 40.f)) continue;
+        hits[i] = true;
+        demolishes[i] = s1.isSupersonic != 0 && (vdot(fwd1, v1) >= SUPERSONIC_MAINTAIN_MIN_SPEED) && s1.team != s2.team;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!hits[i]) continue;
+        const int c2 = i ? a : b;
+        CarState& s1 = cars[i ? b : a];
+        CarState& s2 = cars[c2];
+        if (demolishes[i]) {
             s2.isDemoed = 1;
-            s2.demoRespawnTimer = 3.f;               // DEMO_RESPAWN_TIME
-        } else {
+            s2.demoRespawnTimer = DEMO_RESPAWN_TIME;
+            s2.boost = 0.f; s2.onGround = 1;         // what the game reports for a demolished car
+        } else if (!demolishes[1 - i]) {             // a car that is demolished itself does not bump
+            const V3 v1 = s1.vel0 * BT_TO_UU, velDir = vnorm(v1);
             const float xs[3] = {0.f, 1400.f, 2200.f};
             // Real Rocket League bump velocity curves evaluated at hitter speed |v1|
             const float bumpSpeed = sqrtf(vdot(v1, v1));
@@ -368,8 +394,8 @@ ESIM_HD void carCarCallback(CarState* cars, int a, int b)
             const float ya[3] = {0.75f / 0.9f, 1250.f / 0.9f, 1750.f / 0.9f};
             const float yu[3] = {0.25f / 0.9f, 250.f / 0.9f, 375.f / 0.9f};
             const float base = curveOut(xs, s2.onGround ? yg : ya, 3, bumpSpeed);
-            const V3 up = col2(s2.rot);
-            const V3 imp = s2.onGround ? (velDir * base + up * curveOut(xs, yu, 3, bumpSpeed)) : (velDir * base);
+            const V3 up2 = col2(s2.rot);
+            const V3 imp = s2.onGround ? (velDir * base + up2 * curveOut(xs, yu, 3, bumpSpeed)) : (velDir * base);
             s2.velCache = s2.velCache + imp * UU_TO_BT;
         }
         s1.bumpOther = c2;
@@ -460,8 +486,15 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
     S.nRows = 0;
     bool dz[NC];
     for (int c = 0; c < nCars; c++) { dz[c] = cars[c].isDemoed != 0 || cars[c].justRespawned != 0; cars[c].justRespawned = 0; }
-    // --- Ball: sleep state (only sleeps when resting on ground/kickoff, never in mid-air)
-    const bool ballSleepAtStart = isZero(ball.vel) && isZero(ball.ang) && (ball.pos.z <= (BALL_REST_Z + 1.f) * UU_TO_BT);
+    // --- Ball: sleep state (sleeps when at rest on floor or any arena surface, never in open mid-air)
+    bool ballSleepAtStart = false;
+    if (isZero(ball.vel) && isZero(ball.ang)) {
+        if (ball.pos.z <= (BALL_REST_Z + 1.f) * UU_TO_BT) ballSleepAtStart = true;
+        else if (!inBallSafe(A, ball.pos)) {
+            Manifold tmpMan[BALL_MANIFOLDS];
+            ballSleepAtStart = ballArenaContacts(A, tmpMan, ball.pos, identity3(), BALL_R_BT, BALL_CONTACT_THR);
+        }
+    }
     bool ballActive = !ballSleepAtStart;
     if (!ballSleepAtStart) ball.vel *= powf(1.f - BALL_DRAG, dt);
     PBody& Bb = S.body[0];
@@ -558,7 +591,6 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
     }
     int tag[1 + NC];
     for (int o = 0; o < nObj; o++) tag[o] = ufFind(o);
-    for (int c = 0; c < nCars; c++) if (!dz[c] && tag[1 + c] == tag[0]) ballActive = true;
     Manifold bman[BALL_MANIFOLDS];
     if (!ballSleepAtStart) ballArenaContacts(A, bman, ball.pos, identity3(), BALL_R_BT, BALL_CONTACT_THR);
     else for (int m = 0; m < BALL_MANIFOLDS; m++) { bman[m].obj = -1; bman[m].n = 0; }
@@ -602,6 +634,13 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
             const V3 proj = pA2 - n * d2, diff = pB2 - proj;
             if (dot(diff, diff) > cbThr * cbThr) continue;
             cb[c].n = 1; cb[c].nrm = n; cb[c].pA = pA2; cb[c].pB = pB2; cb[c].d = d2;
+            if (!ballActive) {
+                ballActive = true;
+                ballArenaContacts(A, bman, ball.pos, identity3(), BALL_R_BT, BALL_CONTACT_THR);
+                for (int bi = 0; bi < BALL_MANIFOLDS; bi++)
+                    if (bman[bi].obj >= 0 && bman[bi].n > 0 && nr < 64)
+                        recs[nr++] = {0, 0, (int8_t)bman[bi].obj, (int8_t)tag[0]};
+            }
             continue;
         }
         const int ca = P - 1, cbI = Q - 1;
@@ -663,7 +702,6 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
                 if (idx < 0) idx = 0;
             } else mm.n++;
             mm.p[idx] = pt;
-            carCarCallback(cars, cbI, ca);
         }
         refresh();
         if (mm.n) hits.keepPair(pairIdx(ca, cbI), mm.p, mm.n);
@@ -686,6 +724,8 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
         }
     }
     ESIM_PMARK(7);
+    struct CCPairRef { int8_t ca, cbI; uint8_t rowStart, rowCount; } ccPairs[MAX_PAIRS];
+    int nCCPairs = 0;
     int nSpecial = 0;
     V3 nSum = zero3();
     float dSum = 0.f;
@@ -716,19 +756,35 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
         } else {
             const int ca = m.a, cbI = m.b;
             const CCm& mm = ccm[pairIdx(ca, cbI)];
+            const int rStart = S.nRows;
             for (int q = 0; q < mm.n; q++)
                 pAddContact(S, 1 + cbI, 1 + ca, mm.p[q].n, mm.p[q].pA - cars[cbI].pos, mm.p[q].pB - cars[ca].pos, mm.p[q].dist,
                             CARCAR_FRICTION, CARCAR_RESTITUTION, false);
+            if (S.nRows > rStart && nCCPairs < MAX_PAIRS)
+                ccPairs[nCCPairs++] = {(int8_t)ca, (int8_t)cbI, (uint8_t)rStart, (uint8_t)(S.nRows - rStart)};
         }
     }
     if (nSpecial > 0) {
         const float cnt = (float)nSpecial;
         const float dist = dSum / cnt;
-        const V3 n = nSum * (1.f / cnt);
+        const V3 n = safeNormalized(nSum);
         pAddContact(S, 0, -1, n, n * -dist, zero3(), dist, BALL_FRICTION, BALL_RESTITUTION, false);
     }
     ESIM_PMARK(8);
     pSolve(S);
+    // Bullet OnCarCarCollision: trigger bumps per active car-car manifold (at least one contact with applied impulse > 0)
+    for (int i = 0; i < nCCPairs; i++) {
+        const CCPairRef& ref = ccPairs[i];
+        bool anyImp = false;
+        for (int r = ref.rowStart; r < ref.rowStart + ref.rowCount; r++)
+            if (S.row[r].applied > 0.f) { anyImp = true; break; }
+        if (!anyImp) continue;
+        const CCm& mm = ccm[pairIdx(ref.ca, ref.cbI)];
+        V3 nAvg = zero3(), pAAvg = zero3(), pBAvg = zero3();
+        for (int q = 0; q < mm.n; q++) { nAvg += mm.p[q].n; pAAvg += mm.p[q].pA; pBAvg += mm.p[q].pB; }
+        const float invN = 1.f / (float)mm.n;
+        carCarCallback(cars, ref.cbI, ref.ca, K, safeNormalized(nAvg), pAAvg * invN - cars[ref.cbI].pos, pBAvg * invN - cars[ref.ca].pos);
+    }
     ESIM_PMARK(9);
     if (ballActive) {
         PBody& B = S.body[0];
@@ -741,7 +797,7 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
     ball.sleeping = !ballActive;
     for (int c = 0; c < nCars; c++) {
         CarState& k = cars[c];
-        if (dz[c]) continue;
+        if (dz[c] || k.isDemoed) continue;           // demolished in this tick: stays as it was before the hit, as in the game
         PBody& B = S.body[1 + c];
         const V3 v = B.v + B.dLin, w = B.w + B.dAng;
         if (!isZero(B.push) || !isZero(B.turn))
