@@ -203,11 +203,11 @@ At 16,384 arenas in 3v3, RocketGPU spilled over the card's 8 GB, so that case is
 
 | Mode | Agents | Training agent steps/s | Rollout | PPO update |
 |---|---:|---:|---:|---:|
-| 1v1 | 16,384 | 1,262k | 40.4 ms | 63.5 ms |
-| 2v2 | 16,384 | 1,206k | 43.0 ms | 65.7 ms |
-| 3v3 | 16,380 | 1,136k | 46.9 ms | 68.5 ms |
+| 1v1 | 16,384 | 1,284k | 40.4 ms | 61.7 ms |
+| 2v2 | 16,384 | 1,213k | 43.0 ms | 65.0 ms |
+| 3v3 | 16,380 | 1,121k | 46.9 ms | 70.0 ms |
 
-With `--shared-layers 2 --play-ahead` (overlapping rollout and update on two CUDA streams): **1,405k–1,509k** steps/s in 1v1, **1,445k** in 2v2, and **1,407k** in 3v3 on the same RTX 4060.
+With `--shared-layers 2 --play-ahead` (overlapping rollout and update on two CUDA streams): **1,474k** steps/s in 1v1, **1,439k** in 2v2, and **1,391k** in 3v3 on the same RTX 4060.
 
 **Compared with [GoofPPO](https://github.com/Animentors/GoofPPO) 1.0**, a trainer in Rust with physics on the CPU. Both on the same PC
 (RTX 4060, Ryzen 5 5500, Windows 11), 1v1 training in agent steps per second:
@@ -269,20 +269,18 @@ wheels, inertia and steering curves.
 
 ## Used for training at scale
 
-EclipseRL is the training simulator of a private competitive agent that plays 1v1, 2v2 and 3v3 with one network. The run
-started from random weights on another simulator, moved to EclipseRL at 98 billion agent steps and did the following
-274 billion here, on one rented GPU at a time (RTX 5090, later H200).
+EclipseRL is the training simulator of a private competitive agent that plays 1v1, 2v2 and 3v3 with one network. Trained
+entirely from random weights in EclipseRL, it reached **83% average goal share against Necto** and **34% against Nexto**
+within just **2.6 billion agent steps** (run still ongoing):
 
-![Share of goals against Necto and Nexto over 372 billion agent steps](docs/media/learning_curve.svg)
+![Share of goals against Necto and Nexto over 2.6 billion agent steps](docs/media/learning_curve.svg)
 
-| Goals scored, 331B to 372B steps | 1v1 | 2v2 | 3v3 |
+| Goals scored at 2.6B steps | 1v1 | 2v2 | 3v3 |
 |---|---:|---:|---:|
-| against Necto | 91% | 83% | 66% |
-| against Nexto | 36% | 50% | 43% |
+| against Necto | 73% | 86% | 91% |
+| against Nexto | 36% | 36% | 31% |
 
-These matches were played in RocketSim, so the skills carry over to a simulator the agent did not train on. After
-a mode first passed 95% against Necto it was no longer evaluated, which is why that curve ends early. The agent, its
-rewards and its training setup are not part of this repository.
+The agent, its rewards, and its training setup are not part of this repository.
 
 ## How it works
 
