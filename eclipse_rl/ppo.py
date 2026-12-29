@@ -63,6 +63,7 @@ class PPOConfig:
     cuda_graphs: bool = True           # record the training steps as CUDA graphs: same results, much faster
     use_amp: bool = True               # BF16 autocast on Ampere/Ada/Blackwell Tensor Cores
     fused_loss: bool = True            # single-pass CUDA PPO loss + sampling kernels when available
+    fp8: bool = False                  # replace qualifying hidden Linear layers with FP8Linear (SM >= 89)
 
 
 class _FusedRMSNormFn(torch.autograd.Function):
@@ -429,7 +430,7 @@ class ActorCritic(nn.Module):
         if not first or self.encoder is not None or x.shape[-1] == self.obs_size:
             return net(x)
         first_layer = layers[0]
-        if isinstance(first_layer, nn.Linear):
+        if isinstance(first_layer, nn.Linear) or (hasattr(first_layer, "weight") and type(first_layer).__name__ == "FP8Linear"):
             x = F.linear(x, first_layer.weight.index_select(1, self.inputs), first_layer.bias)
             for layer in layers[1:]:
                 x = layer(x)
@@ -577,6 +578,9 @@ class PPO:
             mask_actions=cfg.mask_actions,
         ).to(self.device)
         self.net.skip_inputs(set.intersection(*(set(getattr(e, "unused_inputs", ())) for e in envs)))
+        if cfg.fp8:
+            from .fp8 import convert_to_fp8
+            convert_to_fp8(self.net)
         self.dist.broadcast_model(self.net)
         if self.dist.enabled:                       # same network, but different actions in every process
             torch.manual_seed((torch.initial_seed() + 7919 * self.dist.rank) % 2**63)

@@ -350,11 +350,13 @@ ESIM_HD bool rayWorld(const ArenaView& A, V3 from, V3 to, float& frac, V3& point
         const TriData t = loadTri(A.tris + ldro(A.wheelGrid.cellTris + i));
         hit |= rayTri(from, to, t.a, t.b, t.c, hf, n);
     }
-    const float H = ARENA_HEIGHT * UU_TO_BT, X = ARENA_EXTENT_X * UU_TO_BT;
+    const float H = A.height, X = A.extentX;
     hit |= rayAxisPlane(from.z, to.z, v3(0.f, 0.f, 1.f), hf, n);
     hit |= rayAxisPlane(H - from.z, H - to.z, v3(0.f, 0.f, -1.f), hf, n);
-    hit |= rayAxisPlane(from.x + X, to.x + X, v3(1.f, 0.f, 0.f), hf, n);
-    hit |= rayAxisPlane(X - from.x, X - to.x, v3(-1.f, 0.f, 0.f), hf, n);
+    if (A.hasSidePlanes) {
+        hit |= rayAxisPlane(from.x + X, to.x + X, v3(1.f, 0.f, 0.f), hf, n);
+        hit |= rayAxisPlane(X - from.x, X - to.x, v3(-1.f, 0.f, 0.f), hf, n);
+    }
     if (!hit) return false;
     frac = hf;
     const float s = 1.f - hf;
@@ -488,7 +490,8 @@ struct CarPoseLite {
 
 template <class OtherCarT>
 ESIM_HD void wheelRay(const ArenaView& A, const CarState& c, const CarConst& k, int i, WheelTick& w,
-                    float& extraPushback, const M3& Iw, const BallState* ball, const OtherCarT* cars, int nCars, int selfIdx)
+                    float& extraPushback, const M3& Iw, const BallState* ball, const OtherCarT* cars, int nCars, int selfIdx,
+                    float ballR = BALL_R_BT, float ballInvI = BALL_INV_I)
 {
     const M3& R = c.rot;
     const V3 wdir = mul(R, v3(0, 0, -1));
@@ -503,11 +506,11 @@ ESIM_HD void wheelRay(const ArenaView& A, const CarState& c, const CarConst& k, 
     // Dynamic wheel raycast against ball (enables real-game flip resets!)
     if (ball != nullptr) {
         const V3 db = source - ball->pos;
-        const float maxR = BALL_R_BT + rayLen + 0.05f;
+        const float maxR = ballR + rayLen + 0.05f;
         if (dot(db, db) <= maxR * maxR) {
             float bf = frac;
             V3 bn = zero3();
-            if (raySphere(source, target, ball->pos, BALL_R_BT, bf, bn)) {
+            if (raySphere(source, target, ball->pos, ballR, bf, bn)) {
                 frac = bf;
                 const float s = 1.f - bf;
                 hp = v3(s * source.x + bf * target.x, s * source.y + bf * target.y, s * source.z + bf * target.z);
@@ -582,7 +585,7 @@ ESIM_HD void wheelRay(const ArenaView& A, const CarState& c, const CarConst& k, 
             if (hitBody == 0 && ball != nullptr) {
                 const V3 rel2 = hp - ball->pos;
                 const V3 c1 = cross(rel2, hn);
-                denom0 += BALL_INV_MASS + dot(hn, cross(c1 * BALL_INV_I, rel2));
+                denom0 += BALL_INV_MASS + dot(hn, cross(c1 * ballInvI, rel2));
             } else if (hitBody >= 1 && cars != nullptr) {
                 const OtherCarT& oc = cars[hitBody - 1];
                 const V3 rel2 = hp - oc.pos;
@@ -643,16 +646,22 @@ struct DynWheelOut {
 template <class OtherCarT = CarState>
 ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, const CarConst& k, float /*erpDt*/,
                         BallState* ball = nullptr, OtherCarT* cars = nullptr, int nCars = 0, int selfIdx = -1,
-                        DynWheelOut* dynOut = nullptr)
+                        DynWheelOut* dynOut = nullptr, const SimCfg& cfg = simCfgDefaultSoccar())
 {
     if (dynOut) dynOut->count = 0;
     const float dt = TICK_DT;
+    const float ballR = cfg.ballR_BT();
+    const float ballInvI = cfg.ballInvI();
+    const float gravZ = cfg.isDefaultSoccar ? GRAVITY_Z : cfg.gravity;
     c.vel0 = c.vel; c.ang0 = c.ang;
     c.totalForce = zero3();
     c.totalTorque = zero3();
     if (c.isDemoed) {
         c.demoRespawnTimer = fmaxf(c.demoRespawnTimer - dt, 0.f);
-        if (c.demoRespawnTimer == 0.f) carRespawn(c, k.spawnZ);
+        if (c.demoRespawnTimer == 0.f) {
+            if (cfg.isDefaultSoccar) carRespawn(c, k.spawnZ);
+            else carRespawnMode(c, k.spawnZ, cfg.mode, cfg.infiniteBoost ? 100.f : 33.3f);
+        }
         if (c.isDemoed) return;
     }
     const M3 Iw = invInertiaWorld(k, c.rot);
@@ -662,7 +671,7 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
     const BallState* rayBall = nullptr;
     if (ball != nullptr) {
         const V3 db = c.pos - ball->pos;
-        const float r = k.boundingR + BALL_R_BT + 1.5f;
+        const float r = k.boundingR + ballR + 1.5f;
         if (dot(db, db) <= r * r) rayBall = ball;
     }
     const OtherCarT* rayCars = nullptr;
@@ -682,13 +691,13 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
     const int nContact = popcount4(c.wheelContacts);
     c.onGround = nContact >= 3;
     const float fwdSpeedUU = dot(c.vel, fwd) * BT_TO_UU;
-    const float realThrottle = (ctl.boost && c.boost > 0 && nContact >= 3) ? 1.f : ctl.throttle, airThrottle = c.isBoosting ? 1.f : ctl.throttle;
+    const float realThrottle = (ctl.boost && (c.boost > 0 || cfg.infiniteBoost) && nContact >= 3) ? 1.f : ctl.throttle, airThrottle = c.isBoosting ? 1.f : ctl.throttle;
     if (!isZero(c.wheelNormal)) {
         const V3 upDir = safeNormalized(c.wheelNormal);
         const bool fullStick = realThrottle != 0.f || (fabsf(fwdSpeedUU) > STOPPING_FORWARD_VEL);
         float scale = 0.5f;
         if (fullStick) scale += 1.f - fabsf(upDir.z);
-        c.totalForce += upDir * scale * (GRAVITY_Z * UU_TO_BT) * CAR_MASS_BT;
+        c.totalForce += upDir * scale * (gravZ * UU_TO_BT) * CAR_MASS_BT;
     }
 
     // ---- _UpdateJump (real Rocket League: StartJump immediate impulse + full 1.0x JUMP_ACCEL, no 0.62 hack) ----
@@ -860,7 +869,7 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
     WheelTick w[4];
     ESIM_PMARK(14);
     for (int i = 0; i < 4; i++)
-        wheelRay(A, c, k, i, w[i], c.extraPushback[i], Iw, rayBall, rayCars, nCars, selfIdx);
+        wheelRay(A, c, k, i, w[i], c.extraPushback[i], Iw, rayBall, rayCars, nCars, selfIdx, ballR, ballInvI);
     ESIM_PMARK(15);
 
     int nNow = 0;
@@ -967,7 +976,7 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
             const V3 push = -w[i].contactNormal;
             const V3 bOff = w[i].contactPoint - rayBall->pos;
             const V3 dV = push * BALL_INV_MASS;
-            const V3 dW = cross(bOff, push) * BALL_INV_I;
+            const V3 dW = cross(bOff, push) * ballInvI;
             if (dynOut) {
                 dynOut->imp[dynOut->count++] = {0, dV, dW};
             } else if (ball != nullptr) {
@@ -1008,7 +1017,8 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
     ESIM_PMARK(18);   // suspension + friction impulses
     // ---- _UpdateBoost ----
     {
-        const bool hasBoost = c.boost > 0;
+        if (cfg.infiniteBoost) c.boost = BOOST_MAX;
+        const bool hasBoost = cfg.infiniteBoost || (c.boost > 0);
         if (hasBoost) {
             if (c.isBoosting) c.isBoosting = (ctl.boost || c.boostingTime < BOOST_MIN_TIME) ? 1 : 0;
             else if (ctl.boost) c.isBoosting = 1;
@@ -1018,9 +1028,14 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
         if (c.isBoosting) c.boostingTime += dt;
         else c.boostingTime = 0;
         if (c.isBoosting) {
-            const float nb = c.boost - BOOST_USED_PER_SECOND * dt;
-            c.boost = nb > 0 ? nb : 0;
-            c.totalForce += BOOST_ACCEL * UU_TO_BT * fwd * CAR_MASS_BT;
+            if (!cfg.infiniteBoost) {
+                const float nb = c.boost - BOOST_USED_PER_SECOND * dt;
+                c.boost = nb > 0 ? nb : 0;
+            }
+            const float bAccel = cfg.isDefaultSoccar ? BOOST_ACCEL : (BOOST_ACCEL * cfg.boostStrength);
+            c.totalForce += bAccel * UU_TO_BT * fwd * CAR_MASS_BT;
+        } else if (!cfg.infiniteBoost && cfg.boostRecharge > 0.f) {
+            c.boost = fminf(c.boost + cfg.boostRecharge * dt, BOOST_MAX);
         }
         c.boost = c.boost < BOOST_MAX ? c.boost : BOOST_MAX;
     }
@@ -1029,11 +1044,11 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
 // ---------------- Bullet step for one car without contacts (phase 2a) ----------------
 // stepSimulation: applyGravity (force is added last), predictUnconstraintMotion (damping 0 -> exactly 1),
 // solver: external impulses F*invM*dt or (T * Iw)*dt; writeBack v + ext; integrateTransforms.
-ESIM_HD void carIntegrateFree(CarState& c, const CarConst& k)
+ESIM_HD void carIntegrateFree(CarState& c, const CarConst& k, const SimCfg& cfg = simCfgDefaultSoccar())
 {
     if (c.isDemoed) return;
     const float dt = TICK_DT;
-    c.totalForce += k.gravityForce;
+    c.totalForce += cfg.isDefaultSoccar ? k.gravityForce : (v3(0.f, 0.f, cfg.gravity * UU_TO_BT) * k.mass);
     const M3 Iw = invInertiaWorld(k, c.rot);
     const V3 extF = c.totalForce * k.invMass * dt;
     const V3 extT = vmulM(c.totalTorque, Iw) * dt;
@@ -1061,11 +1076,11 @@ ESIM_HD void carPostTick(CarState& c, const Controls& ctl)
     c.lastJump = ctl.jump;
 }
 
-ESIM_HD void carFinish(CarState& c)
+ESIM_HD void carFinish(CarState& c, const SimCfg& cfg = simCfgDefaultSoccar())
 {
     if (c.isDemoed) return;
     if (!isZero(c.velCache)) { c.vel += c.velCache; c.velCache = zero3(); }
-    const float vmax = CAR_MAX_SPEED * UU_TO_BT;
+    const float vmax = (cfg.isDefaultSoccar ? CAR_MAX_SPEED : cfg.carMaxSpeed) * UU_TO_BT;
     if (len2(c.vel) > vmax * vmax) c.vel = btNormalize(c.vel) * vmax;
     if (len2(c.ang) > CAR_MAX_ANG_SPEED * CAR_MAX_ANG_SPEED) c.ang = btNormalize(c.ang) * CAR_MAX_ANG_SPEED;
 }

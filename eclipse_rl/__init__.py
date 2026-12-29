@@ -1,7 +1,14 @@
 """EclipseRL: a GPU-native Rocket League simulator with a PPO learner that never leaves the GPU."""
-from .sim import Sim, State, StateExt
+from .sim import Sim, State, StateExt, Mutators, SimConfig
 from .starts import SITUATIONS, Situation, Starts
 from .env import Env, DefaultObs, ExtObs, DefaultReward, LookupTableAction
+from .fused_v3 import FusedExtObs, ConfigurableReward, RewardWeights, has_v3_kernels
+from .actions import MultiDiscreteAction, ContinuousAction, RumbleAction
+from .fp8 import FP8Linear, convert_to_fp8, fp8_supported
+from .replay_starts import ReplayStartPool
+from .recurrent import FrameStackObs, GRUActorCritic
+from .search import BatchedLookaheadSearch, SearchResult
+from .eval_harness import EvalHarness, compute_bradley_terry_elo
 from .ppo import PPO, PPOConfig
 from .optim import MuonWithAuxAdam
 from .opponents import OpponentPool, elo, play
@@ -10,4 +17,4 @@ from .log import TrainLog
 from .rlbot_export import export_rlbot
 from .tune import find_sims
 
-__version__ = "2.2.1"
+__version__ = "3.0.0"

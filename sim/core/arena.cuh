@@ -52,11 +52,21 @@ struct ArenaView {
     // the corresponding triangle grid is guaranteed 100% empty (zero global memory lookups).
     float ballSafeX = 0.f, ballSafeY = 0.f, ballSafeDiag = 0.f, ballSafeZMax = 0.f;
     float wheelSafeX = 0.f, wheelSafeY = 0.f, wheelSafeDiag = 0.f, wheelSafeZMax = 0.f;
+    // Arena analytic plane bounds (BT) and side-plane enable flag (1 for Soccar/Hoops, 0 for hexagonal Dropshot).
+    float extentX = ARENA_EXTENT_X * UU_TO_BT;
+    float extentY = ARENA_EXTENT_Y * UU_TO_BT;
+    float height = ARENA_HEIGHT * UU_TO_BT;
+    int hasSidePlanes = 1;
 };
 
 ESIM_HD bool inBallSafe(const ArenaView& A, V3 p) {
     const float ax = fabsf(p.x), ay = fabsf(p.y);
     return ax < A.ballSafeX && ay < A.ballSafeY && (ax + ay) < A.ballSafeDiag && p.z < A.ballSafeZMax;
+}
+ESIM_HD bool inBallSafeR(const ArenaView& A, V3 p, float extraR) {
+    const float ax = fabsf(p.x), ay = fabsf(p.y);
+    return ax < (A.ballSafeX - extraR) && ay < (A.ballSafeY - extraR) &&
+           (ax + ay) < (A.ballSafeDiag - extraR * 1.41421356f) && p.z < (A.ballSafeZMax - extraR);
 }
 ESIM_HD bool inWheelSafe(const ArenaView& A, V3 p) {
     const float ax = fabsf(p.x), ay = fabsf(p.y);

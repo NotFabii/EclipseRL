@@ -300,13 +300,18 @@ class Env:
                  timeout_seconds: float = 300.0, obs_builder=None, action_parser=None, reward_fn=None,
                  device="cuda", body: int | str = "octane", no_touch_seconds: float = 0.0,
                  starts: Starts | None = None, n_cars: int | None = None, n_blue: int | None = None,
-                 latency: int = 0):
+                 latency: int = 0, mode: str = "soccar", mutators=None):
         total_cars = (2 * team_size) if n_cars is None else int(n_cars)
         blue_cars = (total_cars // 2) if n_blue is None else int(n_blue)
+        sim_kwargs = {"body": body}
         if n_blue is not None or n_cars is not None:
-            self.sim = Sim(mesh_dir, n_sims, total_cars, tick_skip, seed, device, body=body, n_blue=blue_cars)
-        else:
-            self.sim = Sim(mesh_dir, n_sims, total_cars, tick_skip, seed, device, body=body)
+            sim_kwargs["n_blue"] = blue_cars
+        if mode != "soccar" or mutators is not None:
+            sim_kwargs["mode"] = mode
+            if mutators is not None:
+                sim_kwargs["mutators"] = mutators
+        self.sim = Sim(mesh_dir, n_sims, total_cars, tick_skip, seed, device, **sim_kwargs)
+        self.mode = mode
         self.device = self.sim.device
         self.n_sims, self.n_cars, self.n_blue = n_sims, total_cars, blue_cars
         self.n_agents = n_sims * self.n_cars

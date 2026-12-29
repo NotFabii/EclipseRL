@@ -37,9 +37,15 @@ struct ArenaHost {
     std::vector<V3> staticAabb;          // 2 * N_STATICS
     float ballSafeX = 0.f, ballSafeY = 0.f, ballSafeDiag = 0.f, ballSafeZMax = 0.f;
     float wheelSafeX = 0.f, wheelSafeY = 0.f, wheelSafeDiag = 0.f, wheelSafeZMax = 0.f;
+    float extentX = ARENA_EXTENT_X * UU_TO_BT;
+    float extentY = ARENA_EXTENT_Y * UU_TO_BT;
+    float height = ARENA_HEIGHT * UU_TO_BT;
+    int hasSidePlanes = 1;
 
     // meshDir: folder containing soccar/mesh_*.cmf, or the .cmf files directly
     bool load(const std::string& meshDir, float cellUU = 32.f, float ballRadiusUU = 100.f, float carRadiusUU = 100.f);
+    // Mode-aware arena loader: uses .cmf for soccar/hoops/dropshot if present, else generates exact procedural geometry.
+    bool loadMode(const std::string& meshDir, int mode, float cellUU = 32.f, float ballRadiusUU = 100.f, float carRadiusUU = 100.f);
     ArenaView view() const
     {
         ArenaView v;
@@ -54,6 +60,7 @@ struct ArenaHost {
         v.staticAabb = staticAabb.data();
         v.ballSafeX = ballSafeX; v.ballSafeY = ballSafeY; v.ballSafeDiag = ballSafeDiag; v.ballSafeZMax = ballSafeZMax;
         v.wheelSafeX = wheelSafeX; v.wheelSafeY = wheelSafeY; v.wheelSafeDiag = wheelSafeDiag; v.wheelSafeZMax = wheelSafeZMax;
+        v.extentX = extentX; v.extentY = extentY; v.height = height; v.hasSidePlanes = hasSidePlanes;
         return v;
     }
     void printStats() const;

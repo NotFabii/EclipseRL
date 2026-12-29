@@ -28,10 +28,21 @@ struct PadTick {
     {-2048.f, 1036.f, 70.f}, {0.f, 1024.f, 70.f}, {2048.f, 1036.f, 70.f}, {-1788.f, 2302.f, 70.f}, {1788.f, 2302.f, 70.f}, \
     {-3584.f, 2484.f, 70.f}, {3584.f, 2484.f, 70.f}, {0.f, 2816.f, 70.f}, {-940.f, 3308.f, 70.f}, {940.f, 3308.f, 70.f}, \
     {-1792.f, 4184.f, 70.f}, {1792.f, 4184.f, 70.f}, {0.f, 4240.f, 70.f}
+// Hoops boost pad locations (20 pads: 6 big + 14 small inside [-2966,2966] x [-3581,3581]).
+constexpr int N_HOOPS_PADS = 20;
+#define ESIM_HOOPS_PAD_TABLE {-2176.f, -2944.f, 73.f}, {2176.f, -2944.f, 73.f}, {-2432.f, 0.f, 73.f}, {2432.f, 0.f, 73.f}, \
+    {-2176.f, 2944.f, 73.f}, {2176.f, 2944.f, 73.f}, \
+    {-1536.f, -2304.f, 70.f}, {1536.f, -2304.f, 70.f}, {0.f, -2304.f, 70.f}, \
+    {-1280.f, -1024.f, 70.f}, {1280.f, -1024.f, 70.f}, {0.f, -1024.f, 70.f}, \
+    {-1024.f, 0.f, 70.f}, {1024.f, 0.f, 70.f}, \
+    {-1280.f, 1024.f, 70.f}, {1280.f, 1024.f, 70.f}, {0.f, 1024.f, 70.f}, \
+    {-1536.f, 2304.f, 70.f}, {1536.f, 2304.f, 70.f}, {0.f, 2304.f, 70.f}
 #ifdef __CUDACC__
 __constant__ float c_padPos[34][3] = {ESIM_PAD_TABLE};
+__constant__ float c_hoopsPadPos[20][3] = {ESIM_HOOPS_PAD_TABLE};
 #endif
 static const float h_padPos[34][3] = {ESIM_PAD_TABLE};
+static const float h_hoopsPadPos[20][3] = {ESIM_HOOPS_PAD_TABLE};
 
 ESIM_HD V3 padPosUU(int i)
 {
@@ -39,6 +50,15 @@ ESIM_HD V3 padPosUU(int i)
     return v3(c_padPos[i][0], c_padPos[i][1], c_padPos[i][2]);
 #else
     return v3(h_padPos[i][0], h_padPos[i][1], h_padPos[i][2]);
+#endif
+}
+
+ESIM_HD V3 hoopsPadPosUU(int i)
+{
+#ifdef __CUDA_ARCH__
+    return v3(c_hoopsPadPos[i][0], c_hoopsPadPos[i][1], c_hoopsPadPos[i][2]);
+#else
+    return v3(h_hoopsPadPos[i][0], h_hoopsPadPos[i][1], h_hoopsPadPos[i][2]);
 #endif
 }
 
@@ -94,11 +114,40 @@ ESIM_HD void padsPreTick(PadState& p, PadTick& t)
 
 // BoostPadGrid::CheckCollision + BoostPad::_CheckCollide for one car (after this car's _FinishPhysicsTick).
 // Candidates = pads of cells ix-1..ix+1 / iy-1..iy+1 (clamped), ascending; per-pad test unchanged.
-ESIM_HD void padsCheckCar(const PadState& p, PadTick& t, const CarState& c, int ci, const CarConst& K)
+ESIM_HD void padsCheckCar(const PadState& p, PadTick& t, const CarState& c, int ci, const CarConst& K, int mode = MODE_SOCCAR)
 {
+    if (mode == MODE_DROPSHOT) return;
     if (c.isDemoed || c.boost >= 100.f) return;
     const V3 cp = c.pos * BT_TO_UU;
     if (cp.z > 95.f + 250.f) return;
+    if (mode == MODE_HOOPS) {
+        const uint64_t prev = p.prevLocked[ci];
+        uint64_t hit = 0;
+        for (int i = 0; i < N_HOOPS_PADS; i++) {
+            const V3 pb = hoopsPadPosUU(i) * UU_TO_BT;
+            const bool big = i < 6;
+            bool col = false;
+            if ((prev >> i) & 1ull) {
+                const float br = (big ? 160.f : 120.f) * UU_TO_BT;
+                const V3 bmin = pb - v3(br, br, 0.f), bmax = pb + v3(br, br, 64.f * UU_TO_BT);
+                const V3 mn0 = K.hitboxOfs - K.halfExt, mx0 = K.hitboxOfs + K.halfExt;
+                const V3 he = (mx0 - mn0) * 0.5f, lc = (mx0 + mn0) * 0.5f;
+                const M3& r = c.rot;
+                const M3 aR = {v3(fabsf(r.r0.x), fabsf(r.r0.y), fabsf(r.r0.z)), v3(fabsf(r.r1.x), fabsf(r.r1.y), fabsf(r.r1.z)),
+                               v3(fabsf(r.r2.x), fabsf(r.r2.y), fabsf(r.r2.z))};
+                const V3 ctr = mul(r, lc) + c.pos, e = mul(aR, he);
+                const V3 cmin = ctr - e, cmax = ctr + e;
+                col = (bmax.x > cmin.x && bmax.y > cmin.y && bmax.z > cmin.z) && (bmin.x < cmax.x && bmin.y < cmax.y && bmin.z < cmax.z);
+            } else {
+                const float rad = (big ? 208.f : 144.f) * UU_TO_BT;
+                const float dx = c.pos.x - pb.x, dy = c.pos.y - pb.y;
+                if (dx * dx + dy * dy < rad * rad) col = fabsf(c.pos.z - pb.z) < 95.f * UU_TO_BT;
+            }
+            if (col) hit |= 1ull << i;
+        }
+        t.cur[ci] = hit;
+        return;
+    }
     const int ix = (int)(cp.x / 1024 + 4), iy = (int)(cp.y / 1024 + 5);
     const PadCellMasks& M = padCells();
     const int x0 = ix - 1 > 0 ? ix - 1 : 0, x1 = ix + 1 < 7 ? ix + 1 : 7;

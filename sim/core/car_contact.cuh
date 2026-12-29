@@ -257,9 +257,9 @@ ESIM_HD bool carNearArena(const ArenaView& A, V3 pos, const M3& rot, const CarCo
     return !((cOrig.z - floorZ) >= K.contactThr);
 }
 
-ESIM_HD V3 planeOrigin(int i)
+ESIM_HD V3 planeOrigin(const ArenaView& A, int i)
 {
-    const float H = ARENA_HEIGHT * UU_TO_BT, X = ARENA_EXTENT_X * UU_TO_BT;
+    const float H = A.height, X = A.extentX;
     return i == 0 ? v3(0, 0, 0) : i == 1 ? v3(0, 0, H) : i == 2 ? v3(-X, 0, H / 2) : v3(X, 0, H / 2);
 }
 
@@ -282,7 +282,7 @@ ESIM_HD bool carArenaContacts(const ArenaView& A, CarWorldCtx& x, CManifold* ms,
     if (keep) {
         for (int i = 0; i < keep->n; i++) {
             const KeptPoint& q = keep->p[i];
-            CManifold* m = cManifoldFor(ms, q.obj, q.obj < OBJ_PLANE0 ? zero3() : planeOrigin(q.obj - OBJ_PLANE0));
+            CManifold* m = cManifoldFor(ms, q.obj, q.obj < OBJ_PLANE0 ? zero3() : planeOrigin(A, q.obj - OBJ_PLANE0));
             if (!m || m->n == MANIFOLD_POINTS) continue;
             CPoint& p = m->p[m->n++];
             p.locA = q.locA; p.locB = q.locB; p.n = q.n;
@@ -293,12 +293,14 @@ ESIM_HD bool carArenaContacts(const ArenaView& A, CarWorldCtx& x, CManifold* ms,
         if (tris) carMeshContacts(A, x, ms, *tris);
         else { LocalTris local{TriSearch(A, x, K, cOrig)}; carMeshContacts(A, x, ms, local); }
     }
-    const float H = ARENA_HEIGHT * UU_TO_BT, X = ARENA_EXTENT_X * UU_TO_BT;
+    const float H = A.height, X = A.extentX;
     carPlaneContact(x, ms, 0, K, cOrig, v3(0, 0, 1), v3(0, 0, 0));
     if (!inSafe) {
         carPlaneContact(x, ms, 1, K, cOrig, v3(0, 0, -1), v3(0, 0, H));
-        carPlaneContact(x, ms, 2, K, cOrig, v3(1, 0, 0), v3(-X, 0, H / 2));
-        carPlaneContact(x, ms, 3, K, cOrig, v3(-1, 0, 0), v3(X, 0, H / 2));
+        if (A.hasSidePlanes) {
+            carPlaneContact(x, ms, 2, K, cOrig, v3(1, 0, 0), v3(-X, 0, H / 2));
+            carPlaneContact(x, ms, 3, K, cOrig, v3(-1, 0, 0), v3(X, 0, H / 2));
+        }
     }
     bool any = false;
     for (int i = 0; i < CAR_MANIFOLDS; i++) {

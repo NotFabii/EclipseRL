@@ -15,6 +15,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from eclipse_rl import Env, ExtObs, OpponentPool, PPO, PPOConfig, Starts, TrainLog, find_sims, init_distributed  # noqa: E402
+from eclipse_rl.ui.live_bridge import LiveBridge  # noqa: E402
 
 
 def main():
@@ -22,6 +23,9 @@ def main():
     ap.add_argument("--meshes", required=True, help="folder with the dumped Soccar collision meshes (.cmf)")
     ap.add_argument("--sims", default="2048", help="matches per mode (and GPU), or 'auto' to measure the fastest number")
     ap.add_argument("--modes", default="1", help="team sizes, e.g. 1 or 1,2,3 (one env per mode, trained together)")
+    ap.add_argument("--mode", default="soccar",
+                    choices=["soccar", "heatseeker", "hoops", "snowday", "dropshot", "rumble"],
+                    help="game mode to simulate (default: soccar)")
     ap.add_argument("--tick-skip", type=int, default=8)
     ap.add_argument("--batch", type=int, default=100_000)
     ap.add_argument("--minibatch", type=int, default=12_500, help="samples per gradient step")
@@ -37,6 +41,7 @@ def main():
     ap.add_argument("--target-entropy", type=float, default=None, help="adaptive entropy bonus target (e.g. 0.5)")
     ap.add_argument("--mask-actions", action="store_true", help="mask impossible jump/air actions")
     ap.add_argument("--play-ahead", action="store_true", help="overlap next rollout & current update on two CUDA streams")
+    ap.add_argument("--fp8", action="store_true", help="use FP8Linear (float8_e4m3fn) for qualifying hidden layers on SM >= 89")
     ap.add_argument("--ext-obs", action="store_true",
                     help="use ExtObs (continuous boost pad cooldowns and jump/flip/handbrake timers)")
     ap.add_argument("--latency", type=int, default=0,
@@ -58,6 +63,8 @@ def main():
     ap.add_argument("--starts", default=None,
                     help="start situations and their shares, e.g. air=0.2,wall=0.1,shot=0.1 (rest: kickoffs)")
     ap.add_argument("--tensorboard", action="store_true", help="also log for TensorBoard (pip install tensorboard)")
+    ap.add_argument("--live-bridge", action="store_true",
+                    help="emit live metrics/arena snapshots and poll live_tune.json for the EclipseRL Control Panel")
     args = ap.parse_args()
     if args.sims != "auto" and not args.sims.isdigit():
         ap.error("--sims must be a number or 'auto'")
@@ -74,14 +81,15 @@ def main():
                     activation=args.activation, norm=args.norm, residual=args.residual,
                     attention_dim=args.attention_dim, attention_heads=args.attention_heads,
                     optimizer=args.optimizer, muon_lr=args.muon_lr, target_entropy=args.target_entropy,
-                    mask_actions=args.mask_actions, play_ahead=args.play_ahead,
+                    mask_actions=args.mask_actions, play_ahead=args.play_ahead, fp8=args.fp8,
                     lr_end=args.lr_end, ent_coef_end=args.ent_end,
                     schedule_steps=args.schedule_steps, ema_decay=args.ema)
 
     def make_envs(n_sims):
         return [Env(args.meshes, n_sims, team_size=m, tick_skip=args.tick_skip, no_touch_seconds=args.no_touch,
                     seed=args.seed + 1000 * m + 100_003 * dist.rank, starts=starts,
-                    obs_builder=ExtObs() if args.ext_obs else None, latency=args.latency) for m in modes]
+                    obs_builder=ExtObs() if args.ext_obs else None, latency=args.latency,
+                    mode=args.mode) for m in modes]
 
     if args.sims == "auto":
         report = (lambda n, sps: print(f"{n:6d} matches per mode: {sps:>9,.0f} steps/s", flush=True)) if dist.is_main else None
@@ -94,29 +102,67 @@ def main():
     ppo = PPO(envs, cfg, dist=dist, opponents=pool)
     if args.resume:
         ppo.load(args.resume)
+
+    bridge = None
+    bridge_dir = os.environ.get("ECLIPSE_LIVE_BRIDGE_DIR") or (args.out if args.live_bridge else None)
     if dist.is_main:
         log = TrainLog(args.out, ppo.iteration, args.tensorboard)
-        print(f"modes {modes} with {sims} matches each, {dist.world_size} GPU(s) with {sum(e.n_agents for e in envs)} agents each, "
-              f"horizon {ppo.horizon}, params {sum(p.numel() for p in ppo.net.parameters()):,}")
+        if bridge_dir:
+            bridge = LiveBridge(bridge_dir)
+            bridge.set_status("running", mode=args.mode, steps=ppo.total_steps)
+            bridge.emit_arena_from_state(envs[0].sim.view(), mode=args.mode, score=(0, 0), arena_idx=0, force=True)
+        print(f"mode {args.mode}, team sizes {modes} with {sims} matches each, {dist.world_size} GPU(s) with "
+              f"{sum(e.n_agents for e in envs)} agents each, horizon {ppo.horizon}, "
+              f"params {sum(p.numel() for p in ppo.net.parameters()):,}")
     t_start = time.time()
-    for it in range(args.iterations):
-        info = ppo.train_iteration()
+    try:
+        for it in range(args.iterations):
+            if bridge is not None:
+                tune = bridge.apply_tune(ppo=ppo, reward_fn=envs[0].reward_fn)
+                if tune and isinstance(tune.get("reward_weights"), dict):
+                    for extra_env in envs[1:]:
+                        rf = extra_env.reward_fn
+                        weights_obj = getattr(rf, "weights", None)
+                        for k, v in tune["reward_weights"].items():
+                            fv = float(v)
+                            if isinstance(weights_obj, dict):
+                                weights_obj[k] = fv
+                            elif weights_obj is not None and hasattr(weights_obj, k):
+                                setattr(weights_obj, k, fv)
+                            elif hasattr(rf, k):
+                                setattr(rf, k, fv)
+                            elif hasattr(rf, f"w_{k}"):
+                                setattr(rf, f"w_{k}", fv)
+            info = ppo.train_iteration()
+            if dist.is_main:
+                log.write(ppo.iteration, info)
+                if bridge is not None:
+                    bridge.emit_metrics(info["steps"], {
+                        **info,
+                        "iteration": ppo.iteration,
+                        "lr": float(ppo.cfg.lr),
+                        "ent_coef": float(ppo.cfg.ent_coef),
+                    })
+                    bridge.emit_arena_from_state(envs[0].sim.view(), mode=args.mode, score=(0, 0), arena_idx=0)
+                old = f"old {info['old_goals_for']}:{info['old_goals_against']}  " if pool else ""
+                parts = " ".join(f"{k[13:]} {v:.0%}" for k, v in info.items() if k.startswith("reward_share/"))
+                parts = f"[{parts}]  " if parts else ""
+                print(f"it {ppo.iteration:6d}  steps {info['steps']:>12,}  sps {info['sps']:>9,.0f}  "
+                      f"rew {info['reward']:+.4f}  goals {info['goals']:5d}  touches {info['touches']:7.0f}  "
+                      f"ent {info['entropy']:.3f}  vloss {info['value_loss']:.3f}  clip {info['clip_frac']:.3f}  {old}"
+                      f"{parts}[collect {info['collect_s']:.2f}s update {info['update_s']:.2f}s]", flush=True)
+            if ppo.iteration % args.save_every == 0:
+                ppo.save(os.path.join(args.out, f"ckpt_{ppo.iteration}.pt"))
+        ppo.save(os.path.join(args.out, "ckpt_final.pt"))
+        if dist.is_main and bridge is not None:
+            bridge.set_status("completed", steps=ppo.total_steps)
+    finally:
         if dist.is_main:
-            log.write(ppo.iteration, info)
-            old = f"old {info['old_goals_for']}:{info['old_goals_against']}  " if pool else ""
-            parts = " ".join(f"{k[13:]} {v:.0%}" for k, v in info.items() if k.startswith("reward_share/"))
-            parts = f"[{parts}]  " if parts else ""
-            print(f"it {ppo.iteration:6d}  steps {info['steps']:>12,}  sps {info['sps']:>9,.0f}  "
-                  f"rew {info['reward']:+.4f}  goals {info['goals']:5d}  touches {info['touches']:7.0f}  "
-                  f"ent {info['entropy']:.3f}  vloss {info['value_loss']:.3f}  clip {info['clip_frac']:.3f}  {old}"
-                  f"{parts}[collect {info['collect_s']:.2f}s update {info['update_s']:.2f}s]", flush=True)
-        if ppo.iteration % args.save_every == 0:
-            ppo.save(os.path.join(args.out, f"ckpt_{ppo.iteration}.pt"))
-    ppo.save(os.path.join(args.out, "ckpt_final.pt"))
-    if dist.is_main:
-        log.close()
-        print(f"done in {time.time() - t_start:.0f}s")
-    dist.close()
+            if bridge is not None:
+                bridge.close()
+            log.close()
+            print(f"done in {time.time() - t_start:.0f}s")
+        dist.close()
 
 
 if __name__ == "__main__":
