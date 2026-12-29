@@ -285,6 +285,74 @@ def test_estimate_recurrent_and_warnings():
     assert any("minibatch_size" in w for w in res["warnings"])
 
 
+def test_frontend_dict_starts_and_mutators_compat(ui_server, capsys):
+    from eclipse_rl.ui.runner import _ProceduralArena, _is_default_mutators
+
+    # 1. Dict `starts` formatting in /api/estimate & RunManager._build_train_cmd
+    status, _, est = _http_json(
+        f"{ui_server.url}/api/estimate",
+        method="POST",
+        body={
+            "mode": "soccar",
+            "starts": {"air": 0.15, "wall": 0.1, "shot": 0.1, "dribble": 0.05, "random": 0.0},
+        },
+    )
+    assert status == 200
+    assert "--starts air=0.15,wall=0.1,shot=0.1,dribble=0.05" in est["cli_command"]
+    assert "random" not in est["cli_command"]
+    assert "{" not in est["cli_command"]
+
+    # All-zero starts dict should omit --starts
+    status, _, est_zero = _http_json(
+        f"{ui_server.url}/api/estimate",
+        method="POST",
+        body={"mode": "soccar", "starts": {"air": 0.0, "wall": 0.0}},
+    )
+    assert status == 200
+    assert "--starts" not in est_zero["cli_command"]
+
+    # 2. Frontend mutators payload (multipliers + string demo_mode) on /api/preview/start
+    frontend_default_mutators = {
+        "gravity": 1.0,
+        "ball_size": 1.0,
+        "bounciness": 1.0,
+        "infinite_boost": False,
+        "demo_mode": "default",
+    }
+    assert _is_default_mutators(frontend_default_mutators) is True
+    assert _is_default_mutators({**frontend_default_mutators, "demo_mode": "on_contact"}) is False
+    assert _is_default_mutators({**frontend_default_mutators, "gravity": 0.5}) is False
+
+    arena_mult = _ProceduralArena("soccar", mutators={"gravity": 0.5, "ball_size": 1.5, "bounciness": 1.2, "demo_mode": "on_contact"})
+    assert arena_mult.gravity == pytest.approx(-325.0)
+    assert arena_mult.ball_r == pytest.approx(92.75 * 1.5)
+    assert arena_mult.restitution == pytest.approx(0.60 * 1.2)
+    assert arena_mult.demo_mode == 1
+
+    arena_raw = _ProceduralArena("soccar", mutators={"gravity": -1300.0, "demo_mode": "disabled"})
+    assert arena_raw.gravity == pytest.approx(-1300.0)
+    assert arena_raw.demo_mode == 2
+
+    status, _, started = _http_json(
+        f"{ui_server.url}/api/preview/start",
+        method="POST",
+        body={"mode": "soccar", "team_size": 2, "mutators": frontend_default_mutators},
+    )
+    assert status == 200
+    assert started["mode"] == "soccar"
+    frames = _read_sse_events(f"{ui_server.url}/api/preview/stream", count=2, timeout=4.0)
+    assert len(frames) == 2
+    _http_json(f"{ui_server.url}/api/preview/stop", method="POST", body={})
+
+    # 3. ControlPanelServer.handle_error silently ignores client disconnect errors
+    try:
+        raise ConnectionResetError("client closed SSE")
+    except ConnectionResetError:
+        ui_server.server.handle_error(None, ("127.0.0.1", 12345))
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+
+
 # --------------------------------------------------------------------------- Runs, Metrics, Logs, Tune, Checkpoints, League, Export
 def test_disk_run_discovery_and_endpoints(ui_server):
     status, _, data = _http_json(f"{ui_server.url}/api/runs")

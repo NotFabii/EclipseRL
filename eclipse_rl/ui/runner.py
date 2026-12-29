@@ -333,8 +333,9 @@ def estimate_config(cfg: dict[str, Any], default_meshes: str = "") -> dict[str, 
         cmd.append("--fp8")
     if ema > 0:
         cmd += ["--ema", str(ema)]
-    if cfg.get("starts"):
-        cmd += ["--starts", str(cfg["starts"])]
+    starts_str = _format_starts(cfg.get("starts"))
+    if starts_str:
+        cmd += ["--starts", starts_str]
 
     cli_command = " ".join(
         f'"{tok}"' if (" " in tok and not tok.startswith('"')) else tok
@@ -387,6 +388,124 @@ def _heuristic_controls_torch(state: Any, n_cars: int, device: torch.device) -> 
     return ctl
 
 
+_DEMO_MODE_MAP = {
+    "default": 0,
+    "normal": 0,
+    "0": 0,
+    "on_contact": 1,
+    "contact": 1,
+    "1": 1,
+    "disabled": 2,
+    "off": 2,
+    "none": 2,
+    "2": 2,
+}
+
+
+def _format_starts(raw: Any) -> str:
+    """Format starts config (dict or string) into CLI format `air=0.15,wall=0.1`."""
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, dict):
+        parts: list[str] = []
+        for k, v in raw.items():
+            if v is None:
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if fv > 0.0 and not (math.isnan(fv) or math.isinf(fv)):
+                parts.append(f"{k}={fv:g}")
+        return ",".join(parts)
+    return str(raw).strip()
+
+
+def _parse_demo_mode(val: Any) -> int:
+    if val is None:
+        return 0
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, (int, float)):
+        return max(0, min(2, int(val)))
+    key = str(val).strip().lower()
+    if key in _DEMO_MODE_MAP:
+        return _DEMO_MODE_MAP[key]
+    try:
+        return max(0, min(2, int(float(key))))
+    except ValueError:
+        return 0
+
+
+def _parse_gravity(val: Any, default_uu: float = -650.0) -> float:
+    """Accept either multiplier (0 < g <= 10 -> -650 * g) or raw uu/s^2 (negative or 0)."""
+    if val is None or val == "":
+        return default_uu
+    g = float(val)
+    if math.isnan(g) or math.isinf(g):
+        return default_uu
+    if 0.0 < g <= 10.0:
+        return default_uu * g
+    return g
+
+
+def _is_default_mutators(mutators: dict[str, Any] | None) -> bool:
+    """Return True if mutators is empty or contains only stock default settings."""
+    if not mutators:
+        return True
+    if bool(mutators.get("infinite_boost", False)):
+        return False
+    if _parse_demo_mode(mutators.get("demo_mode", 0)) != 0:
+        return False
+    if "gravity" in mutators and mutators["gravity"] is not None:
+        if abs(_parse_gravity(mutators["gravity"]) - (-650.0)) > 1e-3:
+            return False
+    if "ball_size" in mutators and mutators["ball_size"] is not None:
+        if abs(float(mutators["ball_size"]) - 1.0) > 1e-3:
+            return False
+    if "ball_radius" in mutators and mutators["ball_radius"] is not None:
+        if abs(float(mutators["ball_radius"]) - 92.75) > 0.5:
+            return False
+    if "bounciness" in mutators and mutators["bounciness"] is not None:
+        if abs(float(mutators["bounciness"]) - 1.0) > 1e-3:
+            return False
+    if "ball_restitution" in mutators and mutators["ball_restitution"] is not None:
+        if abs(float(mutators["ball_restitution"]) - 0.60) > 1e-3:
+            return False
+    for k, default_v in (("ball_max_speed", 6000.0), ("car_max_speed", 2300.0), ("boost_strength", 1.0), ("boost_recharge", 0.0)):
+        if k in mutators and mutators[k] is not None:
+            if abs(float(mutators[k]) - default_v) > 1e-3:
+                return False
+    return True
+
+
+def _normalize_mutators_for_sim(mutators: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize frontend mutator payload (multipliers + string demo_mode) into raw simulator values."""
+    if not mutators:
+        return {}
+    out: dict[str, Any] = {}
+    if "gravity" in mutators and mutators["gravity"] is not None:
+        out["gravity"] = _parse_gravity(mutators["gravity"])
+    if "ball_radius" in mutators and mutators["ball_radius"] is not None:
+        out["ball_radius"] = float(mutators["ball_radius"])
+    elif "ball_size" in mutators and mutators["ball_size"] is not None:
+        out["ball_radius"] = 92.75 * max(0.25, float(mutators["ball_size"]))
+    if "ball_restitution" in mutators and mutators["ball_restitution"] is not None:
+        out["ball_restitution"] = float(mutators["ball_restitution"])
+    elif "bounciness" in mutators and mutators["bounciness"] is not None:
+        out["ball_restitution"] = max(0.05, min(0.99, 0.60 * float(mutators["bounciness"])))
+    if "infinite_boost" in mutators:
+        out["infinite_boost"] = bool(mutators["infinite_boost"])
+    if "demo_mode" in mutators:
+        out["demo_mode"] = _parse_demo_mode(mutators["demo_mode"])
+    for k in ("ball_max_speed", "car_max_speed", "boost_strength", "boost_recharge"):
+        if k in mutators and mutators[k] is not None:
+            out[k] = float(mutators[k])
+    return out
+
+
 class _ProceduralArena:
     """Self-contained 3D Rocket League physics fallback supporting all 6 modes + mutators."""
 
@@ -402,24 +521,34 @@ class _ProceduralArena:
         # Arena dimensions (Unreal Units)
         if self.mode == "hoops":
             self.half_x, self.half_y, self.ceil_z = 2966.0, 3581.0, 1820.0
-            self.ball_r = float(self.mutators.get("ball_radius", 96.38))
-            self.restitution = float(self.mutators.get("ball_restitution", 0.75))
+            default_r, default_rest = 96.38, 0.75
         elif self.mode == "dropshot":
             self.half_x, self.half_y, self.ceil_z = 4600.0, 4400.0, 2020.0
-            self.ball_r = float(self.mutators.get("ball_radius", 100.45))
-            self.restitution = float(self.mutators.get("ball_restitution", 0.62))
+            default_r, default_rest = 100.45, 0.62
         elif self.mode == "snowday":
             self.half_x, self.half_y, self.ceil_z = 4096.0, 5120.0, 2044.0
-            self.ball_r = float(self.mutators.get("ball_radius", 114.0))
-            self.restitution = float(self.mutators.get("ball_restitution", 0.28))
+            default_r, default_rest = 114.0, 0.28
         else:
             self.half_x, self.half_y, self.ceil_z = 4096.0, 5120.0, 2044.0
-            self.ball_r = float(self.mutators.get("ball_radius", 92.75))
-            self.restitution = float(self.mutators.get("ball_restitution", 0.60))
+            default_r, default_rest = 92.75, 0.60
 
-        self.gravity = float(self.mutators.get("gravity", -650.0))
+        if self.mutators.get("ball_radius") is not None:
+            self.ball_r = max(20.0, float(self.mutators["ball_radius"]))
+        elif self.mutators.get("ball_size") is not None:
+            self.ball_r = max(20.0, default_r * float(self.mutators["ball_size"]))
+        else:
+            self.ball_r = default_r
+
+        if self.mutators.get("ball_restitution") is not None:
+            self.restitution = max(0.05, min(0.99, float(self.mutators["ball_restitution"])))
+        elif self.mutators.get("bounciness") is not None:
+            self.restitution = max(0.05, min(0.99, default_rest * float(self.mutators["bounciness"])))
+        else:
+            self.restitution = default_rest
+
+        self.gravity = _parse_gravity(self.mutators.get("gravity"), default_uu=-650.0)
         self.infinite_boost = bool(self.mutators.get("infinite_boost", False))
-        self.demo_mode = int(self.mutators.get("demo_mode", 0))
+        self.demo_mode = _parse_demo_mode(self.mutators.get("demo_mode", 0))
         self.ball_max_speed = float(self.mutators.get("ball_max_speed", 6000.0))
         self.car_max_speed = float(self.mutators.get("car_max_speed", 2300.0))
 
@@ -844,9 +973,10 @@ class PreviewManager:
             return None
 
         supports_mode = _sim_supports_mode()
+        has_custom_mutators = not _is_default_mutators(mutators)
         if mode != "soccar" and not supports_mode:
             return None
-        if mutators and not supports_mode:
+        if has_custom_mutators and not supports_mode:
             return None
 
         n_cars = (2 * team_size) if n_blue is None else max(n_blue + 1, 2 * team_size)
@@ -861,10 +991,10 @@ class PreviewManager:
                 kwargs["n_blue"] = n_blue
             if supports_mode:
                 kwargs["mode"] = mode
-                if mutators:
+                if has_custom_mutators:
                     sig = inspect.signature(Sim.__init__)
                     if "mutators" in sig.parameters:
-                        kwargs["mutators"] = mutators
+                        kwargs["mutators"] = _normalize_mutators_for_sim(mutators)
             return Sim(meshes_path, **kwargs)
         except Exception:
             return None
@@ -1235,7 +1365,7 @@ class RunManager:
         add("--iterations", config.get("iterations"))
         add("--save-every", config.get("save_every"))
         add("--seed", config.get("seed"))
-        add("--starts", config.get("starts"))
+        add("--starts", _format_starts(config.get("starts")))
         # Optional v3.0 flags wired by integrator
         if config.get("mode") and str(config.get("mode")) != "soccar":
             add("--mode", config.get("mode"))
