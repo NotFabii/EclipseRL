@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eclipse-rl"
-version = "2.1.0"
+version = "2.2.0"
 description = "GPU-native Rocket League simulator with a PPO learner that never leaves the GPU"
 readme = "README.md"
 requires-python = ">=3.10"

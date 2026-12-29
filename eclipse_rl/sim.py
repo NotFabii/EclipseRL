@@ -89,6 +89,19 @@ def _load_library() -> ctypes.CDLL:
         fn.restype = i32
     lib.esim_step_latency_freeze.argtypes = [vp, vp, vp, i32, vp, vp, vp]
     lib.esim_predict_ball_live.argtypes = [vp, vp, vp, i32, i32, vp]
+    if hasattr(lib, "esim_ppo_loss"):
+        lib.esim_ppo_loss.restype = i32
+        lib.esim_ppo_loss.argtypes = [vp, i32, vp, vp, vp, vp, vp, vp, i32, i32, i32, vp, vp, vp, vp]
+    if hasattr(lib, "esim_sample_logits"):
+        lib.esim_sample_logits.restype = i32
+        lib.esim_sample_logits.argtypes = [vp, i32, vp, i32, i32, vp, vp, vp]
+    if hasattr(lib, "esim_default_obs"):
+        lib.esim_default_obs.restype = i32
+        lib.esim_default_obs.argtypes = [vp, vp, vp, vp, i32, i32, i32, i32, vp, vp]
+    if hasattr(lib, "esim_default_reward"):
+        f32 = ctypes.c_float
+        lib.esim_default_reward.restype = i32
+        lib.esim_default_reward.argtypes = [vp, vp, i32, i32, i32, f32, f32, f32, f32, f32, vp, vp, vp]
     return lib
 
 
@@ -101,6 +114,88 @@ def _get_lib() -> ctypes.CDLL:
     if _lib is None:
         _lib = _load_library()
     return _lib
+
+
+def _try_get_lib() -> ctypes.CDLL | None:
+    try:
+        return _get_lib()
+    except Exception:
+        return None
+
+
+def has_fused_ppo() -> bool:
+    lib = _try_get_lib()
+    return bool(lib is not None and hasattr(lib, "esim_ppo_loss") and hasattr(lib, "esim_sample_logits"))
+
+
+def has_fused_env() -> bool:
+    lib = _try_get_lib()
+    return bool(lib is not None and hasattr(lib, "esim_default_obs") and hasattr(lib, "esim_default_reward"))
+
+
+def fused_ppo_loss(logits: torch.Tensor, act: torch.Tensor, logp_old: torch.Tensor, adv: torch.Tensor,
+                   val: torch.Tensor, ret: torch.Tensor, hyper: torch.Tensor,
+                   dlogits: torch.Tensor, dval: torch.Tensor, row_losses: torch.Tensor,
+                   total_b: int = 0) -> None:
+    """Single-pass CUDA discrete PPO loss + analytical backward into preallocated (dlogits, dval, row_losses)."""
+    lib = _get_lib()
+    B, A = logits.shape
+    bf16 = 1 if logits.dtype == torch.bfloat16 else 0
+    stream = ctypes.c_void_p(torch.cuda.current_stream(logits.device).cuda_stream)
+    with torch.cuda.device(logits.device):
+        _check(lib.esim_ppo_loss(
+            ctypes.c_void_p(logits.data_ptr()), bf16,
+            ctypes.c_void_p(act.data_ptr()), ctypes.c_void_p(logp_old.data_ptr()),
+            ctypes.c_void_p(adv.data_ptr()), ctypes.c_void_p(val.data_ptr()),
+            ctypes.c_void_p(ret.data_ptr()), ctypes.c_void_p(hyper.data_ptr()),
+            B, A, int(total_b),
+            ctypes.c_void_p(dlogits.data_ptr()), ctypes.c_void_p(dval.data_ptr()),
+            ctypes.c_void_p(row_losses.data_ptr()), stream) == 0)
+
+
+def fused_sample_logits(logits: torch.Tensor, u: torch.Tensor | None,
+                        act_out: torch.Tensor, logp_out: torch.Tensor) -> None:
+    """Single-pass CUDA discrete action sampling (u=None -> deterministic argmax) + log-prob."""
+    lib = _get_lib()
+    B, A = logits.shape
+    bf16 = 1 if logits.dtype == torch.bfloat16 else 0
+    u_ptr = ctypes.c_void_p(0) if u is None else ctypes.c_void_p(u.data_ptr())
+    stream = ctypes.c_void_p(torch.cuda.current_stream(logits.device).cuda_stream)
+    with torch.cuda.device(logits.device):
+        _check(lib.esim_sample_logits(
+            ctypes.c_void_p(logits.data_ptr()), bf16, u_ptr, B, A,
+            ctypes.c_void_p(act_out.data_ptr()), ctypes.c_void_p(logp_out.data_ptr()), stream) == 0)
+
+
+def fused_default_obs(state: torch.Tensor, prev_action: torch.Tensor, mirror_i32: torch.Tensor,
+                      gather_i32: torch.Tensor, n_sims: int, n_cars: int, n_blue: int,
+                      max_team: int, out: torch.Tensor) -> None:
+    """Single-pass CUDA DefaultObs builder."""
+    lib = _get_lib()
+    stream = ctypes.c_void_p(torch.cuda.current_stream(state.device).cuda_stream)
+    with torch.cuda.device(state.device):
+        _check(lib.esim_default_obs(
+            ctypes.c_void_p(state.data_ptr()), ctypes.c_void_p(prev_action.data_ptr()),
+            ctypes.c_void_p(mirror_i32.data_ptr()), ctypes.c_void_p(gather_i32.data_ptr()),
+            int(n_sims), int(n_cars), int(n_blue), int(max_team),
+            ctypes.c_void_p(out.data_ptr()), stream) == 0)
+
+
+def fused_default_reward(final_state: torch.Tensor, goal: torch.Tensor,
+                         n_sims: int, n_cars: int, n_blue: int,
+                         w_goal: float, w_touch: float, w_vel_to_ball: float,
+                         w_ball_to_goal: float, w_face_ball: float,
+                         rew_out: torch.Tensor, block_sums: torch.Tensor) -> None:
+    """Single-pass CUDA DefaultReward + deterministic per-block term sums."""
+    lib = _get_lib()
+    stream = ctypes.c_void_p(torch.cuda.current_stream(final_state.device).cuda_stream)
+    with torch.cuda.device(final_state.device):
+        _check(lib.esim_default_reward(
+            ctypes.c_void_p(final_state.data_ptr()), ctypes.c_void_p(goal.data_ptr()),
+            int(n_sims), int(n_cars), int(n_blue),
+            float(w_goal), float(w_touch), float(w_vel_to_ball),
+            float(w_ball_to_goal), float(w_face_ball),
+            ctypes.c_void_p(rew_out.data_ptr()), ctypes.c_void_p(block_sums.data_ptr()), stream) == 0)
 
 
 def _check(ok: bool):
@@ -157,13 +252,15 @@ class State:
         """Views into a state tensor [N, width] as written by the simulator."""
         n, c = s.shape[0], n_cars
         cars = s[:, BALL_W:BALL_W + c * CAR_W].view(n, c, CAR_W)
-        return State(
+        st = State(
             ball_pos=s[:, 0:3], ball_vel=s[:, 3:6], ball_ang=s[:, 6:9],
             car_pos=cars[..., 0:3], car_vel=cars[..., 3:6], car_ang=cars[..., 6:9],
             car_forward=cars[..., 9:12], car_up=cars[..., 12:15],
             boost=cars[..., 15], on_ground=cars[..., 16], has_flip=cars[..., 17], is_demoed=cars[..., 18],
             team=cars[..., 19], touched=cars[..., 20], supersonic=cars[..., 21],
             pads=s[:, BALL_W + c * CAR_W:])
+        st._raw = s
+        return st
 
 
 @dataclass
@@ -381,6 +478,8 @@ class Sim:
         """
         if out.shape != (self.n_sims, n_steps, 6) or out.dtype != torch.float32 or not out.is_contiguous():
             raise ValueError(f"Expected contiguous float32 out {(self.n_sims, n_steps, 6)}, got {tuple(out.shape)} {out.dtype}")
+        if out.device != self.device:
+            raise ValueError(f"Expected out on device {self.device}, got {out.device}")
         dm = None if dirty_mask is None else dirty_mask.to(device=self.device, dtype=torch.uint8).contiguous()
         self._call(self.lib.esim_predict_ball_live, dm, out, int(n_steps), int(tick_skip or self.tick_skip))
         return out

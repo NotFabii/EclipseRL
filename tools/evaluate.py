@@ -52,8 +52,8 @@ def main():
     env = Env(args.meshes, args.sims, team_size=args.team, seed=args.seed)
     nets, steps = [], []
     for f in files:
-        ck = torch.load(f, map_location="cuda")
-        nets.append(ActorCritic.from_weights(ck["net"]).cuda())
+        ck = torch.load(f, map_location="cuda", weights_only=True)
+        nets.append(ActorCritic.from_weights(ck["net"], ck.get("cfg")).cuda())
         steps.append(ck["steps"])
     goals = [[0] * len(files) for _ in files]
     for i in range(len(files)):

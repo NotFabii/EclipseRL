@@ -100,3 +100,24 @@ def test_play_counts_for_the_right_player(meshes, team):
     a, b = play(env, Fixed(go), Fixed(idle), seconds=20)
     c, d = play(env, Fixed(idle), Fixed(go), seconds=20)
     assert a > 3 * b and d > 3 * c and a > 50
+
+
+def test_pfsp_prefers_harder_opponents():
+    net = torch.nn.Linear(4, 2)
+    pool = OpponentPool(0.2, save_every=1, swap_every=1, size=4, seed=0, pfsp=2.0)
+    pool.start(net, 0)
+    pool.record(50, 0)                          # snapshot 0: easy (100% goals for)
+    pool._add(net, 1)
+    pool._current_idx = 1
+    pool.record(0, 50)                          # snapshot 1: hard (0% goals for)
+    draws = [0, 0]
+    for _ in range(400):
+        pool._draw()
+        draws[pool.current] += 1
+    assert draws[1] > 10 * draws[0]
+    # Round-trip scores through state_dict / load_state_dict
+    sd = pool.state_dict()
+    pool2 = OpponentPool(0.2, save_every=1, swap_every=1, size=4, seed=0, pfsp=2.0)
+    pool2.start(net, 0)
+    pool2.load_state_dict(sd)
+    assert pool2.scores == pool.scores

@@ -90,3 +90,29 @@ ESIM_API int esim_step_latency_freeze(void* env, const float* prev_controls, con
 // Writes pos(3), vel(3) in UU for steps 1..n_steps (each step = tick_skip ticks) to out [n_sims][n_steps][6].
 ESIM_API int esim_predict_ball_live(void* env, const uint8_t* dirty_mask, float* out,
                                     int n_steps, int tick_skip, void* stream);
+// Fused discrete PPO policy + entropy + value loss and analytical backward (100% deterministic, zero atomics).
+// logits / dlogits: [B][A] (bfloat16 if logits_bf16 != 0 else float32).
+// act: [B] int64; logp_old, adv, val, ret, dval: [B] float32; hyper: [4] float32 (clip, vf_coef, ent_coef, max_grad_norm).
+// total_b: full minibatch denominator for gradient scaling (<= 0 uses B), allowing L2-cache micro-batching.
+// row_losses: [B][4] float32 per-row (pg, vloss, entropy, clipped) for deterministic mean reduction.
+ESIM_API int esim_ppo_loss(const void* logits, int logits_bf16, const int64_t* act,
+                           const float* logp_old, const float* adv, const float* val, const float* ret,
+                           const float* hyper, int B, int A, int total_b,
+                           void* dlogits, float* dval, float* row_losses, void* stream);
+// Fused discrete action sampling + log-prob from logits [B][A] (bfloat16 if logits_bf16 != 0 else float32).
+// u: [B] uniform floats in [0, 1) (if NULL: deterministic argmax). Writes act_out [B] int64 and logp_out [B] float32.
+ESIM_API int esim_sample_logits(const void* logits, int logits_bf16, const float* u, int B, int A,
+                                int64_t* act_out, float* logp_out, void* stream);
+// Fused DefaultObs builder: reads sim state [n_sims][state_width] and prev_action [n_sims][n_cars][8] directly into
+// out [n_sims * n_cars][9 + 8 + 34 + 2 * max_team * 19] in a single coalesced pass.
+ESIM_API int esim_default_obs(const float* state, const float* prev_action,
+                              const int32_t* mirror, const int32_t* gather_idx,
+                              int n_sims, int n_cars, int n_blue, int max_team,
+                              float* out, void* stream);
+// Fused DefaultReward + deterministic per-block term sums (block_size = 256, num_blocks = (n_sims*n_cars + 255) / 256).
+// block_sums: [num_blocks][2][5] float64 (row 0 = signed sums, row 1 = abs sums; slots: goal, touch, vel, face, b2g).
+ESIM_API int esim_default_reward(const float* final_state, const int32_t* goal,
+                                 int n_sims, int n_cars, int n_blue,
+                                 float w_goal, float w_touch, float w_vel_to_ball,
+                                 float w_ball_to_goal, float w_face_ball,
+                                 float* rew_out, double* block_sums, void* stream);

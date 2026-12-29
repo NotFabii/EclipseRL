@@ -164,9 +164,22 @@ observation builder is also called with a few selected matches, so it must not d
 | `vf_coef`, `max_grad_norm` | 1.0, 0.5 | |
 | `hidden` | (256, 256, 256) | Layers of policy and critic each |
 | `shared_layers` | 0 | So many of the first hidden layers are used by both, see [Speed](#speed) |
+| `activation` | `"relu"` | `"relu"`, `"silu"`, `"gelu"`, or `"swiglu"` |
+| `norm` | `"none"` | `"none"`, `"layernorm"`, or `"rmsnorm"` |
+| `residual` | False | Residual skip connections on equal-width hidden layers (pairs cleanly with `swiglu` + `rmsnorm`) |
+| `attention_dim`, `attention_heads` | 0, 4 | Permutation-invariant entity attention over ball, cars, and all 34 boost pads when `attention_dim > 0` |
+| `optimizer`, `muon_lr` | `"adam"`, 0.02 | `"adam"` or `"muon"` (Newton-Schulz orthogonalized momentum for 2D hidden matrices + AdamW for 1D/heads) |
+| `lr_end`, `ent_coef_end`, `schedule_steps` | `None`, `None`, 0 | Cosine LR and linear entropy decay over `schedule_steps` agent steps |
+| `target_entropy`, `target_entropy_lr` | `None`, 0.05 | Adaptive entropy bonus that smoothly tunes `ent_coef` toward `target_entropy` |
+| `ema_decay` | 0.0 | Exponential moving average of weights (`0.995`–`0.999` keeps a smoother eval copy in `ppo.ema_net`) |
+| `mask_actions` | False | Masks impossible jump/air actions (roof-safe) in rollout, training, and RLBot export |
+| `play_ahead` | False | Overlaps next rollout and current PPO update on two CUDA streams (1-iteration lag, up to ~30% faster) |
+| `fused_loss` | True | Fused CUDA PPO loss & sampling kernels when available |
 | `bootstrap_time_limit` | False | See above |
 | `cuda_graphs` | True | Records the training steps as CUDA graphs. Same results, much faster |
 | `use_amp` | True | BF16 on GPUs that support it |
+
+`Env` also accepts `obs_builder=ExtObs()` (adds continuous boost pad cooldowns and car jump/flip/handbrake timers), `n_blue=...` for asymmetric teams (e.g. `team_size=2, n_blue=1` for 1v2), and `latency=1` (or higher) to train with fixed action delay. `OpponentPool(fraction=0.2, pfsp=1.0)` samples harder past snapshots more often based on goal difference.
 
 ## Speed
 
@@ -276,9 +289,9 @@ ratings, errors = elo([[0, goals_old], [goals_new, 0]])
 from eclipse_rl.ppo import ActorCritic
 
 ppo.save("ckpt.pt")
-ck = torch.load("ckpt.pt")
+ck = torch.load("ckpt.pt", weights_only=True)
 env = Env(MESHES, n_sims=64, team_size=1)
-net = ActorCritic.from_weights(ck["net"]).cuda()
+net = ActorCritic.from_weights(ck["net"], ck.get("config")).cuda()
 
 obs = env.reset()
 with torch.no_grad():

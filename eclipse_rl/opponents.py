@@ -34,15 +34,21 @@ class OpponentPool:
     snapshots always cover the whole training evenly.
     """
 
-    def __init__(self, fraction: float = 0.2, save_every: int = 100, swap_every: int = 50, size: int = 32, seed: int = 0):
+    def __init__(self, fraction: float = 0.2, save_every: int = 100, swap_every: int = 50, size: int = 32,
+                 seed: int = 0, pfsp: float = 0.0):
         if not 0.0 < fraction < 1.0:
             raise ValueError("fraction must be between 0 and 1")
         if min(save_every, swap_every) < 1 or size < 2:
             raise ValueError("save_every and swap_every must be >= 1, size >= 2")
+        if pfsp < 0.0:
+            raise ValueError("pfsp must be >= 0")
         self.fraction, self.save_every, self.swap_every, self.size = fraction, save_every, swap_every, size
+        self.pfsp = float(pfsp)
         self.snapshots: list[tuple[int, dict]] = []      # (iteration, weights)
+        self.scores: list[list[float]] = []              # [goals_for, goals_against] per snapshot
         self.net = None                                  # plays the opponent
         self.current = 0                                 # iteration its weights are from
+        self._current_idx = 0
         self._random = random.Random(seed)
 
     def n_matches(self, n_sims: int) -> int:
@@ -54,8 +60,15 @@ class OpponentPool:
         self.net = copy.deepcopy(net).requires_grad_(False)
         self._random.seed(self._random.random() + rank)  # another opponent on every GPU
         self.snapshots = []
+        self.scores = []
         self._add(net, iteration)
         self._draw()
+
+    def record(self, goals_for: float, goals_against: float):
+        """Records goals scored for/against the currently active opponent snapshot (for PFSP sampling)."""
+        if 0 <= self._current_idx < len(self.scores):
+            self.scores[self._current_idx][0] += float(goals_for)
+            self.scores[self._current_idx][1] += float(goals_against)
 
     def update(self, net: torch.nn.Module, iteration: int):
         """Called by PPO after every iteration."""
@@ -67,19 +80,31 @@ class OpponentPool:
     def _add(self, net, iteration):
         if len(self.snapshots) >= self.size:
             self.snapshots = self.snapshots[::2]
+            self.scores = self.scores[::2]
             self.save_every *= 2
         self.snapshots.append((iteration, {k: v.detach().clone() for k, v in net.state_dict().items()}))
+        self.scores.append([0.0, 0.0])
 
     def _draw(self):
-        self.current, weights = self._random.choice(self.snapshots)
-        self.net.load_state_dict(weights)
+        if self.pfsp > 0.0 and len(self.snapshots) > 1:
+            # PFSP: sample harder snapshots (lower win/goal share) with higher weight (1 - win_rate)^pfsp
+            weights = [max(1e-3, 1.0 - (f + 1.0) / (f + a + 2.0)) ** self.pfsp for f, a in self.scores]
+            idx = self._random.choices(range(len(self.snapshots)), weights=weights, k=1)[0]
+        else:
+            idx = self._random.randrange(len(self.snapshots))
+        self._current_idx = idx
+        self.current, w = self.snapshots[idx]
+        self.net.load_state_dict(w)
 
     def state_dict(self) -> dict:
-        return {"snapshots": self.snapshots, "save_every": self.save_every}
+        return {"snapshots": self.snapshots, "save_every": self.save_every, "scores": self.scores}
 
     def load_state_dict(self, state: dict):
         device = next(self.net.parameters()).device
         self.snapshots = [(i, {k: v.to(device) for k, v in w.items()}) for i, w in state["snapshots"]]
+        self.scores = [list(s) for s in state.get("scores", [[0.0, 0.0]] * len(self.snapshots))]
+        if len(self.scores) != len(self.snapshots):
+            self.scores = [[0.0, 0.0] for _ in self.snapshots]
         self.save_every = state["save_every"]
         self._draw()
 

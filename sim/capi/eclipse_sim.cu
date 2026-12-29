@@ -1785,3 +1785,499 @@ ESIM_API int esim_predict_ball_live(void* env, const uint8_t* dirtyMask, float* 
     CKR(cudaGetLastError(), 1);
     return 0;
 }
+
+// ---------------------------------------------------------------- Fused PPO discrete loss & action sampling kernels
+// Portable BF16 <-> FP32 bit conversions (works on all CUDA archs including sm_75 Turing).
+__device__ __forceinline__ float bf16ToF32(uint16_t h) {
+    return __uint_as_float(((uint32_t)h) << 16);
+}
+__device__ __forceinline__ uint16_t f32ToBf16(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u); // preserve NaN
+    u += 0x7FFFu + ((u >> 16) & 1u); // round-to-nearest-even
+    return (uint16_t)(u >> 16);
+}
+template <bool BF16>
+__device__ __forceinline__ float ldLogit(const void* ptr, size_t idx) {
+    if constexpr (BF16) return bf16ToF32(((const uint16_t*)ptr)[idx]);
+    else return ((const float*)ptr)[idx];
+}
+template <bool BF16>
+__device__ __forceinline__ void stLogit(void* ptr, size_t idx, float v) {
+    if constexpr (BF16) ((uint16_t*)ptr)[idx] = f32ToBf16(v);
+    else ((float*)ptr)[idx] = v;
+}
+__device__ __forceinline__ float warpMax(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    return v;
+}
+__device__ __forceinline__ float warpSum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
+template <bool BF16>
+__global__ void __launch_bounds__(128)
+kPpoLossT(const void* __restrict__ logits, const int64_t* __restrict__ act,
+          const float* __restrict__ logpOld, const float* __restrict__ adv,
+          const float* __restrict__ val, const float* __restrict__ ret,
+          const float* __restrict__ hyper, int B, int A, float invB,
+          void* __restrict__ dlogits, float* __restrict__ dval, float* __restrict__ rowLosses)
+{
+    const int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warpId >= B) return;
+    const size_t base = (size_t)warpId * (size_t)A;
+    const int a = (int)act[warpId];
+    const float clip = hyper[0], vfCoef = hyper[1], entCoef = hyper[2];
+    const float advB = adv[warpId];
+    const float lpOld = logpOld[warpId];
+
+    if (A <= 128) {
+        float z[4];
+        float m = -3.402823466e38f;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int k = lane + 32 * j;
+            if (k < A) {
+                z[j] = ldLogit<BF16>(logits, base + k);
+                m = fmaxf(m, z[j]);
+            }
+        }
+        m = warpMax(m);
+        float e[4];
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int k = lane + 32 * j;
+            if (k < A) {
+                e[j] = expf(z[j] - m);
+                s += e[j];
+            }
+        }
+        s = warpSum(s);
+        const float lse = m + logf(s);
+        const float invS = 1.f / s;
+        float h = 0.f, lpA = 0.f;
+        float p[4], lp[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int k = lane + 32 * j;
+            if (k < A) {
+                p[j] = e[j] * invS;
+                lp[j] = z[j] - lse;
+                h -= p[j] * lp[j];
+                if (k == a) lpA = lp[j];
+            }
+        }
+        h = warpSum(h);
+        lpA = warpSum(lpA);
+
+        const float ratio = expf(lpA - lpOld);
+        const float surr1 = ratio * advB;
+        const float rc = fminf(fmaxf(ratio, 1.f - clip), 1.f + clip);
+        const float surr2 = rc * advB;
+        const float gLp = (surr1 <= surr2) ? (-ratio * advB * invB) : 0.f;
+        const float entScale = entCoef * invB;
+
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int k = lane + 32 * j;
+            if (k < A) {
+                const float dl = gLp * ((k == a ? 1.f : 0.f) - p[j]) + entScale * p[j] * (lp[j] + h);
+                stLogit<BF16>(dlogits, base + k, dl);
+            }
+        }
+        if (lane == 0) {
+            const float diff = val[warpId] - ret[warpId];
+            dval[warpId] = (2.f * vfCoef * invB) * diff;
+            float* rl = rowLosses + (size_t)warpId * 4;
+            rl[0] = -fminf(surr1, surr2);
+            rl[1] = diff * diff;
+            rl[2] = h;
+            rl[3] = fabsf(ratio - 1.f) > clip ? 1.f : 0.f;
+        }
+    } else {
+        float m = -3.402823466e38f;
+        for (int k = lane; k < A; k += 32) m = fmaxf(m, ldLogit<BF16>(logits, base + k));
+        m = warpMax(m);
+        float s = 0.f;
+        for (int k = lane; k < A; k += 32) s += expf(ldLogit<BF16>(logits, base + k) - m);
+        s = warpSum(s);
+        const float lse = m + logf(s);
+        const float invS = 1.f / s;
+        float h = 0.f, lpA = 0.f;
+        for (int k = lane; k < A; k += 32) {
+            const float zk = ldLogit<BF16>(logits, base + k);
+            const float pk = expf(zk - m) * invS;
+            const float lpk = zk - lse;
+            h -= pk * lpk;
+            if (k == a) lpA = lpk;
+        }
+        h = warpSum(h);
+        lpA = warpSum(lpA);
+        const float ratio = expf(lpA - lpOld);
+        const float surr1 = ratio * advB;
+        const float rc = fminf(fmaxf(ratio, 1.f - clip), 1.f + clip);
+        const float surr2 = rc * advB;
+        const float gLp = (surr1 <= surr2) ? (-ratio * advB * invB) : 0.f;
+        const float entScale = entCoef * invB;
+        for (int k = lane; k < A; k += 32) {
+            const float zk = ldLogit<BF16>(logits, base + k);
+            const float pk = expf(zk - m) * invS;
+            const float lpk = zk - lse;
+            const float dl = gLp * ((k == a ? 1.f : 0.f) - pk) + entScale * pk * (lpk + h);
+            stLogit<BF16>(dlogits, base + k, dl);
+        }
+        if (lane == 0) {
+            const float diff = val[warpId] - ret[warpId];
+            dval[warpId] = (2.f * vfCoef * invB) * diff;
+            float* rl = rowLosses + (size_t)warpId * 4;
+            rl[0] = -fminf(surr1, surr2);
+            rl[1] = diff * diff;
+            rl[2] = h;
+            rl[3] = fabsf(ratio - 1.f) > clip ? 1.f : 0.f;
+        }
+    }
+}
+
+template <bool BF16>
+__global__ void __launch_bounds__(128)
+kSampleLogitsT(const void* __restrict__ logits, const float* __restrict__ u, int B, int A,
+               int64_t* __restrict__ actOut, float* __restrict__ logpOut)
+{
+    const int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warpId >= B) return;
+    const size_t base = (size_t)warpId * (size_t)A;
+
+    if (u == nullptr) {
+        // Deterministic argmax + log_softmax(max)
+        float bestV = -3.402823466e38f;
+        int bestK = 0;
+        for (int k = lane; k < A; k += 32) {
+            const float zk = ldLogit<BF16>(logits, base + k);
+            if (zk > bestV || (zk == bestV && k < bestK)) { bestV = zk; bestK = k; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bestV, off);
+            const int ok = __shfl_xor_sync(0xFFFFFFFFu, bestK, off);
+            if (ov > bestV || (ov == bestV && ok < bestK)) { bestV = ov; bestK = ok; }
+        }
+        float s = 0.f;
+        for (int k = lane; k < A; k += 32) s += expf(ldLogit<BF16>(logits, base + k) - bestV);
+        s = warpSum(s);
+        if (lane == 0) {
+            actOut[warpId] = (int64_t)bestK;
+            logpOut[warpId] = -logf(s);
+        }
+        return;
+    }
+
+    if (A <= 128) {
+        // Contiguous chunk per lane so warp inclusive scan follows exact action order 0..A-1
+        const int perLane = (A + 31) >> 5;
+        const int start = lane * perLane;
+        float z[4];
+        float m = -3.402823466e38f;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int k = start + j;
+            if (j < perLane && k < A) {
+                z[j] = ldLogit<BF16>(logits, base + k);
+                m = fmaxf(m, z[j]);
+            }
+        }
+        m = warpMax(m);
+        float e[4];
+        float localSum = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int k = start + j;
+            if (j < perLane && k < A) {
+                e[j] = expf(z[j] - m);
+                localSum += e[j];
+            }
+        }
+        // 5-step warp inclusive prefix sum
+        float pref = localSum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float n = __shfl_up_sync(0xFFFFFFFFu, pref, off);
+            if (lane >= off) pref += n;
+        }
+        const float sumExp = __shfl_sync(0xFFFFFFFFu, pref, 31);
+        const float lse = m + logf(sumExp);
+        const float laneStart = pref - localSum;
+        const float target = fminf(u[warpId] * sumExp, sumExp * (1.f - 1e-7f));
+        const unsigned hitMask = __ballot_sync(0xFFFFFFFFu, (laneStart <= target && target < pref));
+        if (hitMask != 0u) {
+            const int winLane = __ffs(hitMask) - 1;
+            if (lane == winLane) {
+                float acc = laneStart;
+                int chosen = start;
+                float chosenZ = z[0];
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int k = start + j;
+                    if (j < perLane && k < A) {
+                        acc += e[j];
+                        chosen = k;
+                        chosenZ = z[j];
+                        if (acc > target) break;
+                    }
+                }
+                actOut[warpId] = (int64_t)chosen;
+                logpOut[warpId] = chosenZ - lse;
+            }
+        } else if (lane == 0) {
+            const float zLast = ldLogit<BF16>(logits, base + (A - 1));
+            actOut[warpId] = (int64_t)(A - 1);
+            logpOut[warpId] = zLast - lse;
+        }
+    } else {
+        float m = -3.402823466e38f;
+        for (int k = lane; k < A; k += 32) m = fmaxf(m, ldLogit<BF16>(logits, base + k));
+        m = warpMax(m);
+        float s = 0.f;
+        for (int k = lane; k < A; k += 32) s += expf(ldLogit<BF16>(logits, base + k) - m);
+        s = warpSum(s);
+        const float lse = m + logf(s);
+        const float target = fminf(u[warpId] * s, s * (1.f - 1e-7f));
+        float running = 0.f;
+        for (int baseK = 0; baseK < A; baseK += 32) {
+            const int k = baseK + lane;
+            const float zk = k < A ? ldLogit<BF16>(logits, base + k) : 0.f;
+            const float ek = k < A ? expf(zk - m) : 0.f;
+            float pref = ek;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const float n = __shfl_up_sync(0xFFFFFFFFu, pref, off);
+                if (lane >= off) pref += n;
+            }
+            const float blockEnd = running + __shfl_sync(0xFFFFFFFFu, pref, 31);
+            const unsigned hitMask = __ballot_sync(0xFFFFFFFFu, k < A && (running + pref - ek <= target) && (target < running + pref));
+            if (hitMask != 0u) {
+                const int winLane = __ffs(hitMask) - 1;
+                if (lane == winLane) {
+                    actOut[warpId] = (int64_t)k;
+                    logpOut[warpId] = zk - lse;
+                }
+                return;
+            }
+            running = blockEnd;
+        }
+        if (lane == 0) {
+            const float zLast = ldLogit<BF16>(logits, base + (A - 1));
+            actOut[warpId] = (int64_t)(A - 1);
+            logpOut[warpId] = zLast - lse;
+        }
+    }
+}
+
+ESIM_API int esim_ppo_loss(const void* logits, int logitsBf16, const int64_t* act,
+                           const float* logpOld, const float* adv, const float* val, const float* ret,
+                           const float* hyper, int B, int A, int totalB,
+                           void* dlogits, float* dval, float* rowLosses, void* stream)
+{
+    if (B < 1 || A < 1) { g_err = "B and A must be >= 1"; return 1; }
+    const int warpsPerBlock = 4;
+    const int nb = (B + warpsPerBlock - 1) / warpsPerBlock;
+    const float invB = 1.f / (float)(totalB > 0 ? totalB : B);
+    cudaStream_t s = (cudaStream_t)stream;
+    if (logitsBf16)
+        kPpoLossT<true><<<nb, warpsPerBlock * 32, 0, s>>>(logits, act, logpOld, adv, val, ret, hyper, B, A, invB, dlogits, dval, rowLosses);
+    else
+        kPpoLossT<false><<<nb, warpsPerBlock * 32, 0, s>>>(logits, act, logpOld, adv, val, ret, hyper, B, A, invB, dlogits, dval, rowLosses);
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
+ESIM_API int esim_sample_logits(const void* logits, int logitsBf16, const float* u, int B, int A,
+                                int64_t* actOut, float* logpOut, void* stream)
+{
+    if (B < 1 || A < 1) { g_err = "B and A must be >= 1"; return 1; }
+    const int warpsPerBlock = 4;
+    const int nb = (B + warpsPerBlock - 1) / warpsPerBlock;
+    cudaStream_t s = (cudaStream_t)stream;
+    if (logitsBf16)
+        kSampleLogitsT<true><<<nb, warpsPerBlock * 32, 0, s>>>(logits, u, B, A, actOut, logpOut);
+    else
+        kSampleLogitsT<false><<<nb, warpsPerBlock * 32, 0, s>>>(logits, u, B, A, actOut, logpOut);
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
+// ---------------------------------------------------------------- Fused DefaultObs & DefaultReward kernels
+__global__ void __launch_bounds__(128)
+kDefaultObs(const float* __restrict__ state, const float* __restrict__ prevAction,
+            const int32_t* __restrict__ mirror, const int32_t* __restrict__ gatherIdx,
+            int nSims, int nCars, int nBlue, int maxTeam, float* __restrict__ out)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = nSims * nCars;
+    if (tid >= total) return;
+    const int i = tid / nCars;
+    const int c = tid - i * nCars;
+    const bool isOrange = c >= nBlue;
+    const float bsg = isOrange ? -1.f : 1.f;
+    constexpr float POS = 1.f / 2300.f;
+    constexpr float VEL = 1.f / 2300.f;
+    constexpr float ANG = 1.f / 3.14159265358979323846f;
+
+    const int stateW = ESIM_BALL_W + nCars * ESIM_CAR_W + ESIM_PADS_W;
+    const int nSlots = 2 * maxTeam;
+    const int obsW = 9 + 8 + 34 + nSlots * 19;
+    const float* st = state + (size_t)i * stateW;
+    const float* pa = prevAction + (size_t)tid * 8;
+    float* o = out + (size_t)tid * obsW;
+
+    // Ball (9)
+    o[0] = st[0] * (POS * bsg); o[1] = st[1] * (POS * bsg); o[2] = st[2] * POS;
+    o[3] = st[3] * (VEL * bsg); o[4] = st[4] * (VEL * bsg); o[5] = st[5] * VEL;
+    o[6] = st[6] * (ANG * bsg); o[7] = st[7] * (ANG * bsg); o[8] = st[8] * ANG;
+    o += 9;
+
+    // Prev action (8)
+#pragma unroll
+    for (int j = 0; j < 8; j++) o[j] = pa[j];
+    o += 8;
+
+    // Pads (34)
+    const float* pads = st + ESIM_BALL_W + nCars * ESIM_CAR_W;
+    if (isOrange) {
+        for (int p = 0; p < ESIM_PADS_W; p++) o[p] = pads[mirror[p]];
+    } else {
+        for (int p = 0; p < ESIM_PADS_W; p++) o[p] = pads[p];
+    }
+    o += ESIM_PADS_W;
+
+    // Cars (nSlots * 19)
+    const int32_t* gRow = gatherIdx + c * nSlots;
+    const int zeroSlot = 2 * nCars;
+    for (int slot = 0; slot < nSlots; slot++) {
+        const int g = gRow[slot];
+        if (g == zeroSlot) {
+#pragma unroll
+            for (int j = 0; j < 19; j++) o[j] = 0.f;
+        } else {
+            const bool flip = g >= nCars;
+            const int sc = flip ? (g - nCars) : g;
+            const float sg = flip ? -1.f : 1.f;
+            const float* cs = st + ESIM_BALL_W + sc * ESIM_CAR_W;
+            o[0]  = cs[0]  * (POS * sg); o[1]  = cs[1]  * (POS * sg); o[2]  = cs[2]  * POS;
+            o[3]  = cs[9]  * sg;         o[4]  = cs[10] * sg;         o[5]  = cs[11];
+            o[6]  = cs[12] * sg;         o[7]  = cs[13] * sg;         o[8]  = cs[14];
+            o[9]  = cs[3]  * (VEL * sg); o[10] = cs[4]  * (VEL * sg); o[11] = cs[5]  * VEL;
+            o[12] = cs[6]  * (ANG * sg); o[13] = cs[7]  * (ANG * sg); o[14] = cs[8]  * ANG;
+            o[15] = cs[15] * 0.01f;
+            o[16] = cs[16];
+            o[17] = cs[17];
+            o[18] = cs[18];
+        }
+        o += 19;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+kDefaultReward(const float* __restrict__ finalState, const int32_t* __restrict__ goal,
+               int nSims, int nCars, int nBlue,
+               float wGoal, float wTouch, float wVelToBall, float wBallToGoal, float wFaceBall,
+               float* __restrict__ rewOut, double* __restrict__ blockSums)
+{
+    __shared__ double shSum[5][256];
+    __shared__ double shAbs[5][256];
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tx = threadIdx.x;
+    const int total = nSims * nCars;
+
+    float r[5] = {0.f, 0.f, 0.f, 0.f, 0.f};
+    if (tid < total) {
+        const int i = tid / nCars;
+        const int c = tid - i * nCars;
+        const float sign = c < nBlue ? 1.f : -1.f;
+        const int stateW = ESIM_BALL_W + nCars * ESIM_CAR_W + ESIM_PADS_W;
+        const float* st = finalState + (size_t)i * stateW;
+        const float* cs = st + ESIM_BALL_W + c * ESIM_CAR_W;
+
+        const int g = goal[i];
+        const float gDiff = (g == 1 ? 1.f : 0.f) - (g == 2 ? 1.f : 0.f);
+        r[0] = (wGoal * gDiff) * sign;
+        if (wTouch != 0.f) r[1] = wTouch * cs[20];
+        if (wVelToBall != 0.f || wFaceBall != 0.f) {
+            const float dx = st[0] - cs[0];
+            const float dy = st[1] - cs[1];
+            const float dz = st[2] - cs[2];
+            const float invD = rsqrtf(fmaxf(dx * dx + dy * dy + dz * dz, 1.f));
+            if (wVelToBall != 0.f)
+                r[2] = (wVelToBall / 2300.f) * ((cs[3] * dx + cs[4] * dy + cs[5] * dz) * invD);
+            if (wFaceBall != 0.f)
+                r[3] = wFaceBall * ((cs[9] * dx + cs[10] * dy + cs[11] * dz) * invD);
+        }
+        if (wBallToGoal != 0.f) {
+            const float dx = -st[0];
+            const float dy = 5120.f * sign - st[1];
+            const float dz = (642.775f * 0.5f) - st[2];
+            const float invG = rsqrtf(fmaxf(dx * dx + dy * dy + dz * dz, 1.f));
+            const float dotBg = st[3] * dx + st[4] * dy + st[5] * dz;
+            r[4] = (wBallToGoal / 6000.f) * (dotBg * invG);
+        }
+        rewOut[tid] = r[0] + r[1] + r[2] + r[3] + r[4];
+    }
+
+#pragma unroll
+    for (int k = 0; k < 5; k++) {
+        shSum[k][tx] = (double)r[k];
+        shAbs[k][tx] = (double)fabsf(r[k]);
+    }
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tx < stride) {
+#pragma unroll
+            for (int k = 0; k < 5; k++) {
+                shSum[k][tx] += shSum[k][tx + stride];
+                shAbs[k][tx] += shAbs[k][tx + stride];
+            }
+        }
+        __syncthreads();
+    }
+    if (tx == 0) {
+        double* out = blockSums + (size_t)blockIdx.x * 10;
+#pragma unroll
+        for (int k = 0; k < 5; k++) {
+            out[k] = shSum[k][0];
+            out[5 + k] = shAbs[k][0];
+        }
+    }
+}
+
+ESIM_API int esim_default_obs(const float* state, const float* prevAction,
+                              const int32_t* mirror, const int32_t* gatherIdx,
+                              int nSims, int nCars, int nBlue, int maxTeam,
+                              float* out, void* stream)
+{
+    if (nSims < 1 || nCars < 1 || maxTeam < 1) { g_err = "invalid dimensions for esim_default_obs"; return 1; }
+    const int total = nSims * nCars;
+    const int nb = (total + 127) / 128;
+    kDefaultObs<<<nb, 128, 0, (cudaStream_t)stream>>>(state, prevAction, mirror, gatherIdx, nSims, nCars, nBlue, maxTeam, out);
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
+ESIM_API int esim_default_reward(const float* finalState, const int32_t* goal,
+                                 int nSims, int nCars, int nBlue,
+                                 float wGoal, float wTouch, float wVelToBall,
+                                 float wBallToGoal, float wFaceBall,
+                                 float* rewOut, double* blockSums, void* stream)
+{
+    if (nSims < 1 || nCars < 1) { g_err = "invalid dimensions for esim_default_reward"; return 1; }
+    const int total = nSims * nCars;
+    const int nb = (total + 255) / 256;
+    kDefaultReward<<<nb, 256, 0, (cudaStream_t)stream>>>(
+        finalState, goal, nSims, nCars, nBlue, wGoal, wTouch, wVelToBall, wBallToGoal, wFaceBall, rewOut, blockSums);
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}

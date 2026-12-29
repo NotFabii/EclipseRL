@@ -71,6 +71,10 @@ class Distributed:
 
     def close(self):
         if self.enabled and td.is_initialized():
+            try:
+                td.barrier()
+            except Exception:
+                pass
             td.destroy_process_group()
 
 

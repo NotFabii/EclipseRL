@@ -71,7 +71,7 @@ def _equivalence(rank, world, port, out):
 def test_same_result_as_one_process(tmp_path, world):
     spawn(_equivalence, world, str(tmp_path))
     ref, ref_infos = learn(None, seed=0)
-    res = [torch.load(tmp_path / f"{r}.pt") for r in range(world)]
+    res = [torch.load(tmp_path / f"{r}.pt", weights_only=True) for r in range(world)]
     for weights, infos in res:
         assert torch.equal(weights, res[0][0])
         assert infos == res[0][1]
@@ -115,7 +115,7 @@ def _train(rank, world, port, meshes, out):
 def test_training_with_simulator(meshes, tmp_path):
     """Two processes on one GPU: different matches, identical networks, also after loading a checkpoint."""
     spawn(_train, 2, meshes, str(tmp_path))
-    a, b = (torch.load(tmp_path / f"{r}.pt") for r in range(2))
+    a, b = (torch.load(tmp_path / f"{r}.pt", weights_only=True) for r in range(2))
     for x, y in zip(a[0] + a[1] + a[2], b[0] + b[1] + b[2]):
         assert torch.equal(x, y)
     assert not torch.equal(a[3][0], b[3][0])
