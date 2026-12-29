@@ -25,7 +25,7 @@ One consumer GPU is enough for real multi-agent experiments.
 Up to version 2.0.0 the project was called Bathysphere. [Switching](docs/getting-started.md#coming-from-bathysphere) takes a few replacements.
 
 **[Documentation](docs/README.md):** [getting started](docs/getting-started.md), [simulator](docs/simulator.md),
-[training](docs/training.md), [in the real game](docs/rlbot.md), [several GPUs](docs/multi-gpu.md)
+[extra modes](docs/extra-modes.md), [control panel](docs/control-panel.md), [training](docs/training.md), [in the real game](docs/rlbot.md), [several GPUs](docs/multi-gpu.md)
 
 ## Quick start
 
@@ -266,7 +266,7 @@ EclipseRL started as a CUDA port of [RocketSim](https://github.com/ZealanL/Rocke
 documented in RocketGPU, such as wheel contacts with the ball, which make flip resets work. All six hitboxes have their own
 wheels, inertia and steering curves.
 
-**Not included:** Hoops, Dropshot, Snow Day, Heatseeker, match clock and overtime.
+**Not included:** match clock and overtime.
 
 ## Used for training at scale
 
@@ -306,6 +306,15 @@ examples/      train.py, render.py
 tools/         benchmark.py, evaluate.py (Elo of checkpoints), export_rlbot.py, parity harness against RocketSim
 tests/         pytest; set ECLIPSE_MESHES to the mesh folder to include the simulator tests
 ```
+
+## Changes in version 3
+
+### Version 3.0
+
+- **All 5 Extra Modes + Physics Mutators on GPU:** native GPU simulation for `heatseeker`, `hoops`, `snowday`, `dropshot` (140 hex floor tiles + ball charge), and `rumble` (all 11 powerups + 9th `use_item` control channel), plus customizable `Mutators` (gravity, ball size/restitution/max speed, boost strength/recharge/infinite boost, demo mode, car max speed) with zero Soccar accuracy regression and a global contact-solver workspace that cuts 3v3 VRAM by ~42%. See [Extra modes & mutators](docs/extra-modes.md).
+- **Fused v3 CUDA kernels:** single-pass deterministic `FusedExtObs` (up to ~9x faster than PyTorch) and 14-term `ConfigurableReward` + `RewardWeights` with `team_spirit` and `zero_sum` (over 100x faster than PyTorch on RTX 4060, zero atomics, FP32 & BF16, CPU fallback).
+- **Web Control Panel (`eclipse-ui`):** zero-dependency offline browser dashboard with live KPIs & Canvas2D charts, visual launch & VRAM estimator, live mid-run tuning (`LiveBridge`), interactive 60 FPS 3D arena viewer across all 6 modes, Bradley-Terry Elo league table, and 1-click RLBot v5 `.zip` export. See [Web Control Panel](docs/control-panel.md).
+- **v3 ML & Search building blocks:** `MultiDiscreteAction`, `ContinuousAction`, `RumbleAction`, `FP8Linear` / `convert_to_fp8` (`torch._scaled_mm` on SM >= 89, `--fp8`), `ReplayStartPool`, `FrameStackObs`, `GRUActorCritic`, GPU `BatchedLookaheadSearch`, and automated `EvalHarness` (`compute_bradley_terry_elo`).
 
 ## Changes in version 2
 

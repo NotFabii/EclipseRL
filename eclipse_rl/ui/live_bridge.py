@@ -39,8 +39,12 @@ def _sanitize_number(val: Any) -> Any:
     return val
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Atomically write JSON to ``path`` using a sibling temp file and ``os.replace``."""
+def _atomic_write_json(path: Path, payload: dict[str, Any], *, ignore_lock_error: bool = False) -> None:
+    """Atomically write JSON to ``path`` using a sibling temp file and ``os.replace``.
+
+    Retries briefly on Windows ``PermissionError`` when a concurrent reader (e.g. SSE poller)
+    briefly holds the target file open.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
     data = json.dumps(_sanitize_number(payload), separators=(",", ":"), ensure_ascii=False)
@@ -48,7 +52,16 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(data)
             f.flush()
-        os.replace(tmp, path)
+        for attempt in range(8):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 7:
+                    if ignore_lock_error:
+                        return
+                    raise
+                time.sleep(0.002 * (attempt + 1))
     finally:
         if tmp.exists():
             try:
@@ -286,7 +299,7 @@ class LiveBridge:
         if not force and (now - self._last_arena_t) < self._arena_interval:
             return False
         self._last_arena_t = now
-        _atomic_write_json(self.arena_path, frame)
+        _atomic_write_json(self.arena_path, frame, ignore_lock_error=True)
         return True
 
     def emit_arena_from_state(
@@ -305,7 +318,7 @@ class LiveBridge:
         self._last_arena_t = now
         elapsed = (now - self._start_mono) if t is None else float(t)
         frame = state_to_arena_frame(state, mode=mode, score=score, t=elapsed, arena_idx=arena_idx)
-        _atomic_write_json(self.arena_path, frame)
+        _atomic_write_json(self.arena_path, frame, ignore_lock_error=True)
         return True
 
     def poll_tune(self) -> dict[str, Any] | None:

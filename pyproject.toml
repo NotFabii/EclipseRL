@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eclipse-rl"
-version = "2.2.1"
+version = "3.0.0"
 description = "GPU-native Rocket League simulator with a PPO learner that never leaves the GPU"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,6 +12,9 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
 # Install the CUDA build of PyTorch first (https://pytorch.org); pip's default wheel on Windows is CPU-only.
 dependencies = ["torch>=2.1"]
+
+[project.scripts]
+eclipse-ui = "eclipse_rl.ui.__main__:main"
 
 [project.optional-dependencies]
 render = ["pillow>=10"]
@@ -24,7 +27,8 @@ test = ["pytest", "numpy"]
 Repository = "https://github.com/NotFabii/EclipseRL"
 
 [tool.setuptools]
-packages = ["eclipse_rl"]
+packages = ["eclipse_rl", "eclipse_rl.ui"]
 
 [tool.setuptools.package-data]
 eclipse_rl = ["lib/*.dll", "lib/*.so", "rlbot_template/*"]
+"eclipse_rl.ui" = ["static/*"]

@@ -28,7 +28,7 @@ import numpy as np
 import torch
 
 from ..rlbot_export import export_rlbot
-from ..sim import PAD_POSITIONS, Sim
+from ..sim import PAD_POSITIONS, Mutators, Sim
 from .live_bridge import LiveBridge, normalize_metrics_record, state_to_arena_frame
 
 VERSION = "3.0.0"
@@ -366,9 +366,10 @@ def _sim_dll_exists() -> bool:
     return (_REPO_ROOT / "eclipse_rl" / "lib" / lib_name).is_file()
 
 
-def _heuristic_controls_torch(state: Any, n_cars: int, device: torch.device) -> torch.Tensor:
+def _heuristic_controls_torch(state: Any, n_cars: int, device: torch.device, mode: str = "soccar") -> torch.Tensor:
     """Simple chase-the-ball controller so real GPU Sim previews look lively and dynamic."""
-    ctl = torch.zeros(1, n_cars, 8, device=device, dtype=torch.float32)
+    ch = 9 if mode == "rumble" else 8
+    ctl = torch.zeros(1, n_cars, ch, device=device, dtype=torch.float32)
     bpos = state.ball_pos[0]  # [3]
     cpos = state.car_pos[0]   # [C, 3]
     cfwd = state.car_forward[0]  # [C, 3]
@@ -385,6 +386,9 @@ def _heuristic_controls_torch(state: Any, n_cars: int, device: torch.device) -> 
     ctl[0, :, 3] = ctl[0, :, 1]                                                          # yaw
     ctl[0, :, 6] = ((dot > 0.75) & (dist_xy > 600.0)).float()                            # boost
     ctl[0, :, 5] = ((dist_xy < 320.0) & (bpos[2] > 180.0) & (state.on_ground[0] > 0.5)).float()  # jump
+    if ch == 9 and getattr(state, "powerup", None) is not None:
+        has_pu = state.powerup[0] > 0
+        ctl[0, :, 8] = (has_pu & (dist_xy < 1800.0)).float()
     return ctl
 
 
@@ -994,7 +998,12 @@ class PreviewManager:
                 if has_custom_mutators:
                     sig = inspect.signature(Sim.__init__)
                     if "mutators" in sig.parameters:
-                        kwargs["mutators"] = _normalize_mutators_for_sim(mutators)
+                        norm = _normalize_mutators_for_sim(mutators)
+                        base = Mutators.for_mode(mode)
+                        for k, v in norm.items():
+                            if hasattr(base, k):
+                                setattr(base, k, v)
+                        kwargs["mutators"] = base
             return Sim(meshes_path, **kwargs)
         except Exception:
             return None
@@ -1048,7 +1057,7 @@ class PreviewManager:
                 while not stop_evt.is_set():
                     t0 = time.monotonic()
                     if sim is not None:
-                        ctl = _heuristic_controls_torch(sim.view(), sim.n_cars, sim.device)
+                        ctl = _heuristic_controls_torch(sim.view(), sim.n_cars, sim.device, mode=mode_clean)
                         goal = sim.step(ctl)
                         g = int(goal[0].item())
                         if g == 1:
