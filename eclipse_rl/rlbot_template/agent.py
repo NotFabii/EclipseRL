@@ -152,7 +152,12 @@ class Agent:
         self_tok = (np.concatenate((ball, prev, self_car)) @ d["enc_self_w"].T + d["enc_self_b"])[None, :]
         ball_tok = (ball @ d["enc_ball_w"].T + d["enc_ball_b"])[None, :]
         car_toks = np.concatenate((other, d["enc_car_role"]), axis=-1) @ d["enc_car_w"].T + d["enc_car_b"]
-        pad_toks = np.concatenate((pads[:, None], d["enc_pad_meta"]), axis=-1) @ d["enc_pad_w"].T + d["enc_pad_b"]
+        if "enc_big_pad_w" in d:
+            big_tok = (pads[:6] @ d["enc_big_pad_w"].T + d["enc_big_pad_b"])[None, :]
+            small_tok = (pads[6:] @ d["enc_small_pad_w"].T + d["enc_small_pad_b"])[None, :]
+            pad_toks = np.concatenate((big_tok, small_tok), axis=0)
+        else:
+            pad_toks = np.concatenate((pads[:, None], d["enc_pad_meta"]), axis=-1) @ d["enc_pad_w"].T + d["enc_pad_b"]
 
         q_in = np.concatenate((self_tok, ball_tok), axis=0)                   # [2, D]
         kv_in = np.concatenate((self_tok, car_toks, pad_toks), axis=0)        # [L, D]

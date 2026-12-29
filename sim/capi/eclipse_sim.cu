@@ -2281,3 +2281,164 @@ ESIM_API int esim_default_reward(const float* finalState, const int32_t* goal,
     CKR(cudaGetLastError(), 1);
     return 0;
 }
+
+// ---------------------------------------------------------------- Fused deterministic RMSNorm (BF16/FP32)
+constexpr int RMS_DW_CHUNKS = 32;
+
+template <bool BF16>
+__global__ void __launch_bounds__(128)
+kRmsNormFwdT(const void* __restrict__ x, const float* __restrict__ weight, float eps,
+             int B, int D, void* __restrict__ y, float* __restrict__ invRms)
+{
+    const int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warpId >= B) return;
+    const size_t base = (size_t)warpId * (size_t)D;
+    if (D <= 512) {
+        float xv[16];
+        float ss = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            const int k = lane + 32 * j;
+            if (k < D) {
+                const float v = ldLogit<BF16>(x, base + k);
+                xv[j] = v;
+                ss += v * v;
+            }
+        }
+        ss = warpSum(ss);
+        const float r = rsqrtf(ss / (float)D + eps);
+        if (lane == 0 && invRms) invRms[warpId] = r;
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            const int k = lane + 32 * j;
+            if (k < D) stLogit<BF16>(y, base + k, xv[j] * r * weight[k]);
+        }
+    } else {
+        float ss = 0.f;
+        for (int k = lane; k < D; k += 32) {
+            const float v = ldLogit<BF16>(x, base + k);
+            ss += v * v;
+        }
+        ss = warpSum(ss);
+        const float r = rsqrtf(ss / (float)D + eps);
+        if (lane == 0 && invRms) invRms[warpId] = r;
+        for (int k = lane; k < D; k += 32) {
+            const float v = ldLogit<BF16>(x, base + k);
+            stLogit<BF16>(y, base + k, v * r * weight[k]);
+        }
+    }
+}
+
+template <bool BF16>
+__global__ void __launch_bounds__(128)
+kRmsNormBwdDxT(const void* __restrict__ x, const void* __restrict__ dy, const float* __restrict__ weight,
+               const float* __restrict__ invRms, int B, int D, void* __restrict__ dx)
+{
+    const int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warpId >= B) return;
+    const size_t base = (size_t)warpId * (size_t)D;
+    const float r = invRms[warpId];
+    const float scale = (r * r) / (float)D;
+    if (D <= 512) {
+        float xv[16], gw[16];
+        float dot = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            const int k = lane + 32 * j;
+            if (k < D) {
+                const float xk = ldLogit<BF16>(x, base + k);
+                const float gwk = ldLogit<BF16>(dy, base + k) * weight[k];
+                xv[j] = xk;
+                gw[j] = gwk;
+                dot += gwk * xk;
+            }
+        }
+        dot = warpSum(dot);
+        const float c = scale * dot;
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            const int k = lane + 32 * j;
+            if (k < D) stLogit<BF16>(dx, base + k, r * (gw[j] - c * xv[j]));
+        }
+    } else {
+        float dot = 0.f;
+        for (int k = lane; k < D; k += 32) {
+            dot += ldLogit<BF16>(dy, base + k) * weight[k] * ldLogit<BF16>(x, base + k);
+        }
+        dot = warpSum(dot);
+        const float c = scale * dot;
+        for (int k = lane; k < D; k += 32) {
+            const float xk = ldLogit<BF16>(x, base + k);
+            const float gwk = ldLogit<BF16>(dy, base + k) * weight[k];
+            stLogit<BF16>(dx, base + k, r * (gwk - c * xk));
+        }
+    }
+}
+
+template <bool BF16>
+__global__ void __launch_bounds__(64)
+kRmsNormBwdDwPartT(const void* __restrict__ x, const void* __restrict__ dy, const float* __restrict__ invRms,
+                   int B, int D, float* __restrict__ dwScratch)
+{
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    const int chunk = blockIdx.y;
+    if (k >= D) return;
+    const int bStart = (int)(((int64_t)chunk * B) / RMS_DW_CHUNKS);
+    const int bEnd = (int)(((int64_t)(chunk + 1) * B) / RMS_DW_CHUNKS);
+    float acc = 0.f;
+    for (int b = bStart; b < bEnd; b++) {
+        const size_t idx = (size_t)b * (size_t)D + (size_t)k;
+        acc += ldLogit<BF16>(dy, idx) * ldLogit<BF16>(x, idx) * invRms[b];
+    }
+    dwScratch[(size_t)chunk * (size_t)D + (size_t)k] = acc;
+}
+
+__global__ void __launch_bounds__(64)
+kRmsNormBwdDwSum(const float* __restrict__ dwScratch, int D, float* __restrict__ dwOut)
+{
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= D) return;
+    float acc = 0.f;
+#pragma unroll
+    for (int c = 0; c < RMS_DW_CHUNKS; c++) acc += dwScratch[(size_t)c * (size_t)D + (size_t)k];
+    dwOut[k] = acc;
+}
+
+ESIM_API int esim_rmsnorm_fwd(const void* x, int isBf16, const float* weight, float eps,
+                              int B, int D, void* y, float* invRms, void* stream)
+{
+    if (B < 1 || D < 1) { g_err = "invalid dimensions for esim_rmsnorm_fwd"; return 1; }
+    const int warpsPerBlock = 4;
+    const int nb = (B + warpsPerBlock - 1) / warpsPerBlock;
+    cudaStream_t s = (cudaStream_t)stream;
+    if (isBf16)
+        kRmsNormFwdT<true><<<nb, warpsPerBlock * 32, 0, s>>>(x, weight, eps, B, D, y, invRms);
+    else
+        kRmsNormFwdT<false><<<nb, warpsPerBlock * 32, 0, s>>>(x, weight, eps, B, D, y, invRms);
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
+ESIM_API int esim_rmsnorm_bwd(const void* x, const void* dy, int isBf16, const float* weight,
+                              const float* invRms, int B, int D,
+                              void* dx, float* dwScratch, float* dwOut, void* stream)
+{
+    if (B < 1 || D < 1) { g_err = "invalid dimensions for esim_rmsnorm_bwd"; return 1; }
+    const int warpsPerBlock = 4;
+    const int nb = (B + warpsPerBlock - 1) / warpsPerBlock;
+    const int nbD = (D + 63) / 64;
+    dim3 gridDw(nbD, RMS_DW_CHUNKS);
+    cudaStream_t s = (cudaStream_t)stream;
+    if (isBf16) {
+        kRmsNormBwdDxT<true><<<nb, warpsPerBlock * 32, 0, s>>>(x, dy, weight, invRms, B, D, dx);
+        kRmsNormBwdDwPartT<true><<<gridDw, 64, 0, s>>>(x, dy, invRms, B, D, dwScratch);
+    } else {
+        kRmsNormBwdDxT<false><<<nb, warpsPerBlock * 32, 0, s>>>(x, dy, weight, invRms, B, D, dx);
+        kRmsNormBwdDwPartT<false><<<gridDw, 64, 0, s>>>(x, dy, invRms, B, D, dwScratch);
+    }
+    kRmsNormBwdDwSum<<<nbD, 64, 0, s>>>(dwScratch, D, dwOut);
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}

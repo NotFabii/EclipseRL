@@ -10,4 +10,4 @@ from .log import TrainLog
 from .rlbot_export import export_rlbot
 from .tune import find_sims
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"

@@ -339,3 +339,33 @@ def test_muon_attention_target_entropy_and_play_ahead(meshes, tmp_path):
     assert all(torch.isfinite(torch.tensor(v)) for v in info2.values())
     env.sim.close()
     env2.sim.close()
+
+
+@pytest.mark.parametrize("D", [32, 256, 768])
+@pytest.mark.parametrize("bf16", [False, True])
+def test_fused_rmsnorm_matches_pytorch(meshes, D, bf16):
+    from eclipse_rl.ppo import RMSNorm
+    from eclipse_rl.sim import has_fused_rmsnorm
+
+    if not has_fused_rmsnorm():
+        pytest.skip("fused RMSNorm CUDA kernel not built")
+    if bf16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 not supported on this GPU")
+    torch.manual_seed(42)
+    dtype = torch.bfloat16 if bf16 else torch.float32
+    x = torch.randn(1024, D, device="cuda", dtype=dtype, requires_grad=True)
+    dy = torch.randn(1024, D, device="cuda", dtype=dtype)
+    norm = RMSNorm(D).cuda()
+    y = norm(x)
+    y.backward(dy)
+
+    x_ref = x.detach().float().requires_grad_(True)
+    w_ref = norm.weight.detach().float().requires_grad_(True)
+    inv = torch.rsqrt(x_ref.square().mean(-1, keepdim=True) + norm.eps)
+    y_ref = x_ref * inv * w_ref
+    y_ref.backward(dy.float())
+
+    tol = 2e-2 if bf16 else 1e-4
+    assert torch.allclose(y.float(), y_ref.detach(), atol=tol, rtol=tol)
+    assert torch.allclose(x.grad.float(), x_ref.grad, atol=tol, rtol=tol)
+    assert torch.allclose(norm.weight.grad, w_ref.grad, atol=5e-2 if bf16 else 1e-3, rtol=1e-2 if bf16 else 1e-3)

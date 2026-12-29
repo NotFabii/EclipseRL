@@ -24,7 +24,8 @@ import torch.nn.functional as F
 from .distributed import Distributed
 from .opponents import OpponentPool, goals_of_first, split_teams
 from .optim import MuonWithAuxAdam
-from .sim import PAD_POSITIONS, fused_ppo_loss, fused_sample_logits, has_fused_ppo
+from .sim import (fused_ppo_loss, fused_rmsnorm_bwd, fused_rmsnorm_fwd, fused_sample_logits,
+                  has_fused_ppo, has_fused_rmsnorm)
 
 
 @dataclass
@@ -64,8 +65,39 @@ class PPOConfig:
     fused_loss: bool = True            # single-pass CUDA PPO loss + sampling kernels when available
 
 
+class _FusedRMSNormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        orig_shape = x.shape
+        D = orig_shape[-1]
+        x2 = x.contiguous().view(-1, D)
+        w = weight.float().contiguous()
+        y = torch.empty(orig_shape, dtype=x2.dtype, device=x2.device)
+        need_bwd = x.requires_grad or weight.requires_grad
+        inv_rms = torch.empty(x2.shape[0], dtype=torch.float32, device=x2.device) if need_bwd else None
+        fused_rmsnorm_fwd(x2, w, eps, y, inv_rms)
+        if need_bwd:
+            ctx.save_for_backward(x2, w, inv_rms)
+            ctx.orig_shape = orig_shape
+            ctx.w_dtype = weight.dtype
+        return y
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x2, w, inv_rms = ctx.saved_tensors
+        D = x2.shape[1]
+        dy2 = dy.contiguous().view(-1, D)
+        if dy2.dtype != x2.dtype:
+            dy2 = dy2.to(x2.dtype)
+        dx = torch.empty_like(x2)
+        dw_scratch = torch.empty(32, D, dtype=torch.float32, device=x2.device)
+        dw = torch.empty(D, dtype=torch.float32, device=x2.device)
+        fused_rmsnorm_bwd(x2, dy2, w, inv_rms, dx, dw_scratch, dw)
+        return dx.view(ctx.orig_shape), dw.to(ctx.w_dtype), None
+
+
 class RMSNorm(nn.Module):
-    """Root-mean-square layer normalization (FP32 variance for BF16 stability)."""
+    """Root-mean-square layer normalization (uses single-pass fused CUDA kernel when available)."""
 
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -73,6 +105,8 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.is_cuda and has_fused_rmsnorm() and x.dtype in (torch.float32, torch.bfloat16):
+            return _FusedRMSNormFn.apply(x, self.weight, self.eps)
         inv = torch.rsqrt(x.float().square().mean(-1, keepdim=True).add_(self.eps)).to(x.dtype)
         return x * inv * self.weight
 
@@ -165,17 +199,12 @@ class EntityAttentionEncoder(nn.Module):
         max_team = n_car_slots // 2
         roles = [1.0] * (max_team - 1) + [-1.0] * max_team
         self.register_buffer("car_role", torch.tensor(roles, dtype=torch.float32).unsqueeze(-1))
-        pad_xy = PAD_POSITIONS[:, :2].clone()
-        pad_xy[:, 0] /= 4096.0
-        pad_xy[:, 1] /= 5120.0
-        is_big = torch.zeros(34, 1, dtype=torch.float32)
-        is_big[:6] = 1.0
-        self.register_buffer("pad_meta", torch.cat((pad_xy, is_big), dim=-1))  # [34, 3]
 
         self.self_proj = nn.Linear(17 + car_dim, dim)
         self.ball_proj = nn.Linear(9, dim)
         self.car_proj = nn.Linear(car_dim + 1, dim)
-        self.pad_proj = nn.Linear(4, dim)
+        self.big_pad_proj = nn.Linear(6, dim)
+        self.small_pad_proj = nn.Linear(28, dim)
         self.q_norm = RMSNorm(dim)
         self.kv_norm = RMSNorm(dim)
         self.q_proj = nn.Linear(dim, dim, bias=False)
@@ -195,11 +224,11 @@ class EntityAttentionEncoder(nn.Module):
         ball_tok = self.ball_proj(ball).unsqueeze(1)                                         # [B, 1, D]
         role = self.car_role.to(dtype=obs.dtype).unsqueeze(0).expand(B, -1, -1)
         car_toks = self.car_proj(torch.cat((other, role), dim=-1))                           # [B, O, D]
-        pmeta = self.pad_meta.to(dtype=obs.dtype).unsqueeze(0).expand(B, -1, -1)
-        pad_toks = self.pad_proj(torch.cat((pads.unsqueeze(-1), pmeta), dim=-1))             # [B, 34, D]
+        big_pad_tok = self.big_pad_proj(pads[:, :6]).unsqueeze(1)                            # [B, 1, D]
+        small_pad_tok = self.small_pad_proj(pads[:, 6:]).unsqueeze(1)                        # [B, 1, D]
 
         q_in = torch.cat((self_tok, ball_tok), dim=1)                                        # [B, 2, D]
-        kv_in = torch.cat((self_tok, car_toks, pad_toks), dim=1)                             # [B, L, D]
+        kv_in = torch.cat((self_tok, car_toks, big_pad_tok, small_pad_tok), dim=1)           # [B, 1+O+2, D]
         L = kv_in.shape[1]
 
         q = self.q_proj(self.q_norm(q_in)).view(B, 2, self.heads, self.head_dim).transpose(1, 2)

@@ -116,3 +116,10 @@ ESIM_API int esim_default_reward(const float* final_state, const int32_t* goal,
                                  float w_goal, float w_touch, float w_vel_to_ball,
                                  float w_ball_to_goal, float w_face_ball,
                                  float* rew_out, double* block_sums, void* stream);
+// Fused deterministic RMSNorm forward & backward (BF16 or FP32 x/y/dy/dx, FP32 weight/dweight/inv_rms).
+// dw_scratch: [32][D] float32 deterministic partial sums buffer (zero atomics).
+ESIM_API int esim_rmsnorm_fwd(const void* x, int is_bf16, const float* weight, float eps,
+                              int B, int D, void* y, float* inv_rms, void* stream);
+ESIM_API int esim_rmsnorm_bwd(const void* x, const void* dy, int is_bf16, const float* weight,
+                              const float* inv_rms, int B, int D,
+                              void* dx, float* dw_scratch, float* dw_out, void* stream);
