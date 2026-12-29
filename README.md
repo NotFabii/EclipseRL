@@ -14,7 +14,7 @@ One consumer GPU is enough for real multi-agent experiments.
 
 - **Fast:** 20 million arena ticks per second in 1v1 on an RTX 4060, about 167,000 times real time.
   On an RTX 5060 Ti it runs 1.9x to 3.4x as fast as RocketGPU.
-- **Trains quickly:** up to 1.26 million agent steps per second end to end on an RTX 4060 (1.45M+ with shared layers and `play_ahead`), updates included.
+- **Trains quickly:** up to 1.28 million agent steps per second end to end on an RTX 4060 (**1.59M** with shared layers and `play_ahead`), updates included.
 - **Accurate:** [measured against recordings of the real game](docs/accuracy.md), typically less than 1 uu off after a second.
   Includes 4-wheel flip resets and all six hitboxes.
 - **Reproducible:** the same start and the same controls give bit-identical matches in every run on the same GPU and build.
@@ -207,28 +207,29 @@ At 16,384 arenas in 3v3, RocketGPU spilled over the card's 8 GB, so that case is
 | 2v2 | 16,384 | 1,213k | 43.0 ms | 65.0 ms |
 | 3v3 | 16,380 | 1,121k | 46.9 ms | 70.0 ms |
 
-With `--shared-layers 2 --play-ahead` (overlapping rollout and update on two CUDA streams): **1,474k** steps/s in 1v1, **1,439k** in 2v2, and **1,391k** in 3v3 on the same RTX 4060.
+With `--shared-layers 2 --play-ahead` (overlapping rollout and update on two CUDA streams): **1,589k** steps/s in 1v1, **1,499k** in 2v2, and **1,415k** in 3v3 on the same RTX 4060. With the full modern stack (`--shared-layers 2 --activation swiglu --norm rmsnorm --residual --optimizer muon --mask-actions --play-ahead`, 702k params): **541k** (1v1), **533k** (2v2), and **530k** (3v3).
 
-**Compared with [GoofPPO](https://github.com/Animentors/GoofPPO) 1.0**, a trainer in Rust with physics on the CPU. Both on the same PC
-(RTX 4060, Ryzen 5 5500, Windows 11), 1v1 training in agent steps per second:
+**Compared with [GoofPPO](https://github.com/Animentors/GoofPPO) 1.2** (`--features cuda`, cuBLASLt + CUDA graphs + auto-tuned `play_ahead`). Both measured on the exact same PC
+(RTX 4060, AMD Ryzen 5 5500, Windows 11), 1v1 training in agent steps per second:
 
-| Cars | EclipseRL | GoofPPO | Speedup |
-|---:|---:|---:|---:|
-| 2,048 | 423k | 322k | **1.3x** |
-| 4,096 | 516k | 334k | **1.5x** |
-| 8,192 | 584k | 338k | **1.7x** |
-| 16,384 | 609k | 337k | **1.8x** |
+| Cars | EclipseRL 2.2 | GoofPPO 1.2 (CPU physics) | GoofPPO 1.2 (GPU physics*) | Speedup vs CPU / GPU |
+|---:|---:|---:|---:|---:|
+| 2,048 | **424k** | 325k | 355k | **1.30x** / **1.19x** |
+| 4,096 | **517k** | 354k | 461k | **1.46x** / **1.12x** |
+| 8,192 | **568k** | 337k | 544k | **1.68x** / **1.04x** |
+| 16,384 | **609k** | 323k | 530k | **1.89x** / **1.15x** |
+
+<sub>* GoofPPO 1.2's optional `physics = "gpu"` mode embeds EclipseRL's CUDA simulator (`crates/sim`).</sub>
 
 <details>
 <summary>Conditions</summary>
 
 - Same for both: shared 512 x 3, policy and critic 512 x 2 each, ReLU, no normalization, 131,072 steps per update, 2 epochs,
-  minibatch 16,384, Adam, learning rate 3e-4, `tick_skip = 8`, self-play, kickoffs only, 150 s time limit. This network is
-  larger than EclipseRL's default.
-- The trainers ran in turns: two runs of EclipseRL and three of GoofPPO, each the median of 25 updates. GoofPPO was measured with
-  its own `bench`, after it had tuned itself to this PC, and with `play_ahead` on.
-- Not the same: observations (GoofPPO's bot sees more, which costs it some speed), rewards and physics.
-- GoofPPO depends on the CPU. On its author's laptop (Ryzen 7 7445HS, RTX 4050) it reports 403k to 422k.
+  minibatch 16,384, Adam (`weight_decay = 0`), learning rate 3e-4, `tick_skip = 8`, self-play, kickoffs only, 150 s time limit,
+  `play_ahead` enabled. This network (1.7M parameters) is much larger than EclipseRL's default.
+- GoofPPO 1.2 was built with `--features cuda` (CUDA 12.8, cuBLASLt, CUDA graphs) and measured with its own `bench` after
+  auto-tuning to this PC, for both `run.physics = "cpu"` (RocketSim on 12 CPU threads) and `run.physics = "gpu"`.
+- Not the same: observations (GoofPPO's bot has 272 inputs vs EclipseRL's 165) and rewards.
 - This is about speed only, not about which agent learns more per step.
 
 </details>
@@ -310,8 +311,8 @@ tests/         pytest; set ECLIPSE_MESHES to the mesh folder to include the simu
 
 ### Version 2.2
 
-- **Fused CUDA training kernels:** single-pass deterministic CUDA kernels for discrete PPO loss + analytical backward (`esim_ppo_loss`), warp-scan action sampling (`esim_sample_logits`), `DefaultObs`, and `DefaultReward`, plus L2-cache micro-batching (`16,384`) and cuBLASLt inference fusion — **+19–23% faster** end-to-end training with bit-identical results.
-- **Dual-stream GPU `play_ahead`:** optionally overlaps the next rollout with the current PPO update on two CUDA streams (`play_ahead=True`, up to **1.45M–1.5M SPS** on an RTX 4060 with `shared_layers=2`).
+- **Fused CUDA training kernels:** single-pass deterministic CUDA kernels for discrete PPO loss + analytical backward (`esim_ppo_loss`), warp-scan action sampling (`esim_sample_logits`), `DefaultObs`, `DefaultReward`, and `RMSNorm` forward/backward (`esim_rmsnorm_fwd`/`bwd`), plus L2-cache micro-batching (`16,384`) and cuBLASLt inference fusion — **+19–23% faster** baseline training and **>2x faster** `Res-SwiGLU + RMSNorm + Muon` with bit-identical results.
+- **Dual-stream GPU `play_ahead`:** optionally overlaps the next rollout with the current PPO update on two CUDA streams (`play_ahead=True`, up to **1.59M SPS** on an RTX 4060 with `shared_layers=2`).
 - **Muon optimizer & modern architectures:** `optimizer="muon"` (Newton-Schulz orthogonalized momentum for 2D hidden matrices + fused AdamW for 1D/heads), **Residual SwiGLU** (`activation="swiglu", residual=True`), `RMSNorm` / `LayerNorm`, `SiLU` / `GELU`, and permutation-invariant **Entity Attention** (`attention_dim`) over the ball, cars, and all 34 boost pads.
 - **Training extras:** adaptive `target_entropy`, roof-safe `mask_actions`, **PFSP** league sampling (`OpponentPool(..., pfsp=...)`), **EMA** (`ema_decay`), cosine LR & linear entropy schedules, **`ExtObs`**, asymmetric teams (`n_blue`), and fixed action **`latency`** training.
 - **Full RLBot v5 export:** all new architectures (including Residual SwiGLU, Entity Attention, Action Masking, `ExtObs`, and EMA weights) export to standalone pure-NumPy RLBot v5 bots.

@@ -76,7 +76,8 @@ def export_rlbot(checkpoint: str, folder: str, name: str = "EclipseRL", tick_ski
         enc = model.encoder
         att_info = {"dim": enc.dim, "heads": enc.heads, "car_dim": enc.car_dim, "n_other": enc.n_other}
         for name_p, mod in (("self", enc.self_proj), ("ball", enc.ball_proj), ("car", enc.car_proj),
-                            ("pad", enc.pad_proj), ("q", enc.q_proj), ("kv", enc.kv_proj), ("o", enc.o_proj)):
+                            ("big_pad", enc.big_pad_proj), ("small_pad", enc.small_pad_proj),
+                            ("q", enc.q_proj), ("kv", enc.kv_proj), ("o", enc.o_proj)):
             arrays[f"enc_{name_p}_w"] = mod.weight.detach().float().numpy()
             if mod.bias is not None:
                 arrays[f"enc_{name_p}_b"] = mod.bias.detach().float().numpy()
@@ -84,7 +85,6 @@ def export_rlbot(checkpoint: str, folder: str, name: str = "EclipseRL", tick_ski
         arrays["enc_kv_norm_w"] = enc.kv_norm.weight.detach().float().numpy()
         arrays["enc_out_norm_w"] = enc.out_norm.weight.detach().float().numpy()
         arrays["enc_car_role"] = enc.car_role.detach().float().numpy()
-        arrays["enc_pad_meta"] = enc.pad_meta.detach().float().numpy()
 
     blocks = []
     seq = list(model.shared) + list(model.policy)

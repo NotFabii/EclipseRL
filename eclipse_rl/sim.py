@@ -102,6 +102,13 @@ def _load_library() -> ctypes.CDLL:
         f32 = ctypes.c_float
         lib.esim_default_reward.restype = i32
         lib.esim_default_reward.argtypes = [vp, vp, i32, i32, i32, f32, f32, f32, f32, f32, vp, vp, vp]
+    if hasattr(lib, "esim_rmsnorm_fwd"):
+        f32 = ctypes.c_float
+        lib.esim_rmsnorm_fwd.restype = i32
+        lib.esim_rmsnorm_fwd.argtypes = [vp, i32, vp, f32, i32, i32, vp, vp, vp]
+    if hasattr(lib, "esim_rmsnorm_bwd"):
+        lib.esim_rmsnorm_bwd.restype = i32
+        lib.esim_rmsnorm_bwd.argtypes = [vp, vp, i32, vp, vp, i32, i32, vp, vp, vp, vp]
     return lib
 
 
@@ -131,6 +138,11 @@ def has_fused_ppo() -> bool:
 def has_fused_env() -> bool:
     lib = _try_get_lib()
     return bool(lib is not None and hasattr(lib, "esim_default_obs") and hasattr(lib, "esim_default_reward"))
+
+
+def has_fused_rmsnorm() -> bool:
+    lib = _try_get_lib()
+    return bool(lib is not None and hasattr(lib, "esim_rmsnorm_fwd") and hasattr(lib, "esim_rmsnorm_bwd"))
 
 
 def fused_ppo_loss(logits: torch.Tensor, act: torch.Tensor, logp_old: torch.Tensor, adv: torch.Tensor,
@@ -196,6 +208,35 @@ def fused_default_reward(final_state: torch.Tensor, goal: torch.Tensor,
             float(w_goal), float(w_touch), float(w_vel_to_ball),
             float(w_ball_to_goal), float(w_face_ball),
             ctypes.c_void_p(rew_out.data_ptr()), ctypes.c_void_p(block_sums.data_ptr()), stream) == 0)
+
+
+def fused_rmsnorm_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float,
+                      y: torch.Tensor, inv_rms: torch.Tensor | None) -> None:
+    """Single-pass CUDA RMSNorm forward (BF16 or FP32 x/y, FP32 weight)."""
+    lib = _get_lib()
+    B, D = x.shape
+    bf16 = 1 if x.dtype == torch.bfloat16 else 0
+    inv_ptr = ctypes.c_void_p(0) if inv_rms is None else ctypes.c_void_p(inv_rms.data_ptr())
+    stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+    with torch.cuda.device(x.device):
+        _check(lib.esim_rmsnorm_fwd(
+            ctypes.c_void_p(x.data_ptr()), bf16, ctypes.c_void_p(weight.data_ptr()),
+            float(eps), int(B), int(D), ctypes.c_void_p(y.data_ptr()), inv_ptr, stream) == 0)
+
+
+def fused_rmsnorm_bwd(x: torch.Tensor, dy: torch.Tensor, weight: torch.Tensor, inv_rms: torch.Tensor,
+                      dx: torch.Tensor, dw_scratch: torch.Tensor, dw_out: torch.Tensor) -> None:
+    """Deterministic CUDA RMSNorm backward (BF16 or FP32 x/dy/dx, FP32 weight/dw, zero atomics)."""
+    lib = _get_lib()
+    B, D = x.shape
+    bf16 = 1 if x.dtype == torch.bfloat16 else 0
+    stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
+    with torch.cuda.device(x.device):
+        _check(lib.esim_rmsnorm_bwd(
+            ctypes.c_void_p(x.data_ptr()), ctypes.c_void_p(dy.data_ptr()), bf16,
+            ctypes.c_void_p(weight.data_ptr()), ctypes.c_void_p(inv_rms.data_ptr()),
+            int(B), int(D), ctypes.c_void_p(dx.data_ptr()),
+            ctypes.c_void_p(dw_scratch.data_ptr()), ctypes.c_void_p(dw_out.data_ptr()), stream) == 0)
 
 
 def _check(ok: bool):
