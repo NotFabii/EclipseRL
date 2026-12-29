@@ -123,3 +123,69 @@ ESIM_API int esim_rmsnorm_fwd(const void* x, int is_bf16, const float* weight, f
 ESIM_API int esim_rmsnorm_bwd(const void* x, const void* dy, int is_bf16, const float* weight,
                               const float* inv_rms, int B, int D,
                               void* dx, float* dw_scratch, float* dw_out, void* stream);
+
+// ---------------------------------------------------------------- EclipseRL v3.0 Extra Modes & Mutators
+#define ESIM_MODE_SOCCAR     0
+#define ESIM_MODE_HEATSEEKER 1
+#define ESIM_MODE_HOOPS      2
+#define ESIM_MODE_SNOWDAY    3
+#define ESIM_MODE_DROPSHOT   4
+#define ESIM_MODE_RUMBLE     5
+
+#define ESIM_DEMO_NORMAL     0
+#define ESIM_DEMO_ON_CONTACT 1
+#define ESIM_DEMO_DISABLED   2
+
+#define ESIM_PWR_NONE         0
+#define ESIM_PWR_SPIKES       1
+#define ESIM_PWR_PLUNGER      2
+#define ESIM_PWR_HAYMAKER     3
+#define ESIM_PWR_BOOT         4
+#define ESIM_PWR_MAGNET       5
+#define ESIM_PWR_GRAPPLE      6
+#define ESIM_PWR_DISRUPTOR    7
+#define ESIM_PWR_FREEZER      8
+#define ESIM_PWR_POWER_HITTER 9
+#define ESIM_PWR_SWAPPER      10
+#define ESIM_PWR_TORNADO      11
+
+#define ESIM_DROPSHOT_TILES 140
+
+typedef struct EsimMutators {
+    float gravity;          // uu/s^2 (default -650.0)
+    float ball_radius;      // uu (default 91.24999)
+    float ball_restitution; // default 0.6
+    float ball_max_speed;   // uu/s (default 6000.0)
+    float boost_strength;   // multiplier (default 1.0)
+    float boost_recharge;   // boost/sec when not boosting (default 0.0)
+    int32_t infinite_boost; // 0 or 1
+    int32_t demo_mode;      // 0=normal, 1=on_contact, 2=disabled
+    float car_max_speed;    // uu/s (default 2300.0)
+} EsimMutators;
+
+// Mode-aware arena loader: loads <mesh_dir>/<mode>/*.cmf if present, else generates exact procedural geometry.
+ESIM_API void* esim_arena_load_mode(const char* mesh_dir, int mode);
+
+// Creates a simulator batch with a specific game mode and optional mutators (NULL = mode defaults).
+ESIM_API void* esim_create_mode(void* arena, int n_sims, int n_blue, int n_orange, int tick_skip,
+                                uint32_t seed, int mode, const EsimMutators* mutators);
+
+// Updates mutators on an existing env (invalidates cached CUDA graphs).
+ESIM_API int esim_set_mutators(void* env, const EsimMutators* mutators);
+
+// Registers a persistent GPU buffer [n_sims][n_cars] uint8 for Rumble use_item triggers (NULL = none).
+ESIM_API int esim_set_use_item_buf(void* env, const uint8_t* use_item);
+
+// Exports mode-specific state tensors on GPU (any NULL output pointer is skipped).
+ESIM_API int esim_export_mode_state(void* env, uint8_t* tiles_out, int32_t* ball_charge_out,
+                                    int32_t* target_team_out, int32_t* powerup_out,
+                                    float* powerup_timer_out, uint8_t* powerup_active_out,
+                                    void* stream);
+
+// Directly sets Dropshot tiles [n_sims][140] uint8, ball_charge [n_sims] int32, and last_team [n_sims] int32.
+ESIM_API int esim_set_dropshot_state(void* env, const uint8_t* tiles_in, const int32_t* ball_charge_in,
+                                     const int32_t* last_team_in, const uint8_t* mask, void* stream);
+
+// Directly sets Rumble powerup [n_sims][n_cars] int32, timer [n_sims][n_cars] float32, active [n_sims][n_cars] uint8.
+ESIM_API int esim_set_rumble_state(void* env, const int32_t* powerup_in, const float* timer_in,
+                                   const uint8_t* active_in, const uint8_t* mask, void* stream);

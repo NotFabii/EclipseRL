@@ -16,6 +16,7 @@
 // The sort/refresh rules follow Bullet closely (same order, same comparisons).
 #pragma once
 #include "arena.cuh"
+#include "modes.cuh"
 
 namespace esim {
 
@@ -207,13 +208,16 @@ ESIM_HD void addBallPoint(Manifold* ms, int obj, V3 pos, const M3& rot, V3 pB, V
 }
 
 // Ball–arena contact search for one tick (fresh manifolds): insert points, then refresh.
-ESIM_HD bool ballArenaContacts(const ArenaView& A, Manifold* ms, V3 c, const M3& rot, float r, float thr)
+ESIM_HD bool ballArenaContacts(const ArenaView& A, Manifold* ms, V3 c, const M3& rot, float r, float thr,
+                               bool isSnowday = false, bool skipFloor = false)
 {
-    const float H = ARENA_HEIGHT * UU_TO_BT, X = ARENA_EXTENT_X * UU_TO_BT;
-    const bool inSafe = inBallSafe(A, c);
+    const float H = A.height, X = A.extentX;
+    const float extraR = fmaxf(0.f, r - BALL_RADIUS * UU_TO_BT);
+    const bool inSafe = (extraR == 0.f) ? inBallSafe(A, c) : inBallSafeR(A, c, extraR);
+    const float rFloor = isSnowday ? (PUCK_HALF_H * UU_TO_BT) : r;
     for (int i = 0; i < BALL_MANIFOLDS; i++) { ms[i].obj = -1; ms[i].n = 0; }
     // Fast-out in open air: guaranteed zero mesh triangles and zero plane contacts!
-    if (inSafe && (c.z - r) >= thr) return false;
+    if (inSafe && (skipFloor || (c.z - rFloor) >= thr)) return false;
     // meshes (skipped completely in exact mesh-free interior!)
     if (!inSafe) {
         uint32_t b, e;
@@ -223,15 +227,27 @@ ESIM_HD bool ballArenaContacts(const ArenaView& A, Manifold* ms, V3 c, const M3&
             const TriData t = loadTri(A.tris + ti);
             V3 p, n;
             float d;
-            if (sphereTri(c, r, thr, t, loadInfo(A.triInfo + ti), p, n, d)) addBallPoint(ms, ldro(A.triMesh + ti), c, rot, p, n, d, thr);
+            if (sphereTri(c, r, thr, t, loadInfo(A.triInfo + ti), p, n, d)) {
+                if (isSnowday) {
+                    const float rEff = puckEffRadiusBT(n, r);
+                    d += (r - rEff);
+                    if (d > thr) continue;
+                }
+                addBallPoint(ms, ldro(A.triMesh + ti), c, rot, p, n, d, thr);
+            }
         }
     }
     // planes (RocketSim adds them in addition to the meshes; btConvexPlaneCollisionAlgorithm)
-    { const float d = c.z - r;       if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 0, c, rot, v3(c.x, c.y, 0.f), v3(0, 0, 1), d, thr); }
+    if (!skipFloor) {
+        const float d = c.z - rFloor;
+        if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 0, c, rot, v3(c.x, c.y, 0.f), v3(0, 0, 1), d, thr);
+    }
     if (!inSafe) {
-        { const float d = H - (c.z + r); if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 1, c, rot, v3(c.x, c.y, H), v3(0, 0, -1), d, thr); }
-        { const float d = c.x - r + X;   if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 2, c, rot, v3(-X, c.y, c.z), v3(1, 0, 0), d, thr); }
-        { const float d = X - (c.x + r); if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 3, c, rot, v3(X, c.y, c.z), v3(-1, 0, 0), d, thr); }
+        { const float d = H - (c.z + rFloor); if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 1, c, rot, v3(c.x, c.y, H), v3(0, 0, -1), d, thr); }
+        if (A.hasSidePlanes) {
+            { const float d = c.x - r + X;   if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 2, c, rot, v3(-X, c.y, c.z), v3(1, 0, 0), d, thr); }
+            { const float d = X - (c.x + r); if (d < thr) addBallPoint(ms, OBJ_PLANE0 + 3, c, rot, v3(X, c.y, c.z), v3(-1, 0, 0), d, thr); }
+        }
     }
     bool any = false;
     for (int i = 0; i < BALL_MANIFOLDS; i++) {
