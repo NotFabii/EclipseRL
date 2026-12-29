@@ -1,0 +1,1010 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EclipseRL v3.0 — RL Telemetry &amp; Control Panel</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%23818cf8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='%23090d16'/%3E%3Ccircle cx='16' cy='16' r='10' fill='url(%23g)'/%3E%3Ccircle cx='20' cy='13' r='8' fill='%23090d16'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ================================================================ TOP BAR -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" title="EclipseRL v3.0 Control Panel">
+          <svg class="brand-logo" viewBox="0 0 36 36" aria-hidden="true">
+            <defs>
+              <linearGradient id="eclipseGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#38bdf8"/>
+                <stop offset="55%" stop-color="#818cf8"/>
+                <stop offset="100%" stop-color="#34d399"/>
+              </linearGradient>
+            </defs>
+            <rect x="1" y="1" width="34" height="34" rx="9" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+            <circle cx="17" cy="18" r="9.5" fill="url(#eclipseGrad)"/>
+            <circle cx="21.5" cy="14.5" r="7.5" fill="#0f172a"/>
+            <circle cx="11.5" cy="23.5" r="1.4" fill="#e0f2fe"/>
+          </svg>
+          <div class="brand-text">
+            <span class="brand-name">EclipseRL</span>
+            <span class="version-pill" id="app-version">v3.0</span>
+          </div>
+        </div>
+
+        <div class="divider-v"></div>
+
+        <div class="run-selector-wrap">
+          <label for="run-selector" class="sr-only">Active Training Run</label>
+          <span class="run-selector-label">RUN</span>
+          <div class="select-shell">
+            <select id="run-selector" class="select-control" aria-label="Select training run">
+              <option value="">No active runs</option>
+            </select>
+          </div>
+          <button id="btn-refresh-runs" class="icon-btn" title="Refresh runs list" aria-label="Refresh runs">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.27"/>
+              <path d="M16.5 3.75v3.5h-3.5"/>
+            </svg>
+          </button>
+          <button id="btn-stop-run" class="btn btn-danger-soft btn-sm hidden" title="Stop active training run">
+            <span class="stop-square"></span> Stop Run
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <!-- Live GPU Pill -->
+        <div class="gpu-pill" id="gpu-pill" title="GPU Telemetry">
+          <div class="gpu-pill-head">
+            <svg class="gpu-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <rect x="2.5" y="4.5" width="15" height="11" rx="2"/>
+              <circle cx="7.5" cy="10" r="2.2"/>
+              <circle cx="13" cy="10" r="1.5"/>
+              <path d="M5 15.5v1.5M10 15.5v1.5M15 15.5v1.5"/>
+            </svg>
+            <span class="gpu-name" id="gpu-name">Detecting GPU...</span>
+            <span class="badge badge-cyan hidden" id="gpu-cuda-badge">CUDA</span>
+          </div>
+          <div class="gpu-pill-metrics">
+            <div class="gpu-vram-bar" title="VRAM Usage">
+              <div class="gpu-vram-fill" id="gpu-vram-fill" style="width: 0%"></div>
+            </div>
+            <span class="mono-stat" id="gpu-vram-text">-- / -- GB</span>
+            <span class="sep-dot">&middot;</span>
+            <span class="mono-stat" id="gpu-util">--%</span>
+            <span class="sep-dot">&middot;</span>
+            <span class="mono-stat" id="gpu-temp">--&deg;C</span>
+          </div>
+        </div>
+
+        <!-- Connection Pill -->
+        <div class="conn-pill" id="conn-pill" data-state="connecting">
+          <span class="status-dot" id="conn-dot"></span>
+          <span class="conn-text" id="conn-text">Connecting</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- ================================================================ NAVIGATION TABS -->
+    <nav class="tabbar" role="tablist" aria-label="Control Panel Sections">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="dashboard" id="nav-dashboard">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.5" y="2.5" width="6.5" height="6.5" rx="1.4"/>
+          <rect x="11" y="2.5" width="6.5" height="4.5" rx="1.4"/>
+          <rect x="11" y="9" width="6.5" height="8.5" rx="1.4"/>
+          <rect x="2.5" y="11" width="6.5" height="6.5" rx="1.4"/>
+        </svg>
+        <span>Dashboard</span>
+        <kbd class="kbd-hint">1</kbd>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="launch" id="nav-launch">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M11.5 3.5c3.2 0 5 1.8 5 5-2 3.2-5 5.8-8.2 7.2l-4-4C5.7 8.5 8.3 5.5 11.5 3.5z"/>
+          <circle cx="12.2" cy="7.8" r="1.2"/>
+          <path d="M5.5 12.8 3 17l4.2-2.5"/>
+        </svg>
+        <span>Launch &amp; Config</span>
+        <kbd class="kbd-hint">2</kbd>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="arena" id="nav-arena">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 2.5 17 6.3v7.4L10 17.5 3 13.7V6.3L10 2.5z"/>
+          <path d="M3 6.3 10 10l7-3.7M10 10v7.5"/>
+        </svg>
+        <span>3D Arena</span>
+        <span class="tab-live-dot hidden" id="arena-live-indicator"></span>
+        <kbd class="kbd-hint">3</kbd>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="league" id="nav-league">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M6 3.5h8v4a4 4 0 0 1-8 0v-4z"/>
+          <path d="M6 5H3.5a1.5 1.5 0 0 0 0 3H6M14 5h2.5a1.5 1.5 0 0 1 0 3H14"/>
+          <path d="M10 11.5v4M6.5 16.5h7"/>
+        </svg>
+        <span>League &amp; Export</span>
+        <kbd class="kbd-hint">4</kbd>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="benchmarks" id="nav-benchmarks">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.5" y="3.5" width="15" height="13" rx="2"/>
+          <path d="m6 8 2.5 2L6 12M10.5 12h3.5"/>
+        </svg>
+        <span>Benchmarks &amp; Logs</span>
+        <kbd class="kbd-hint">5</kbd>
+      </button>
+    </nav>
+
+    <!-- ================================================================ MAIN WORKSPACE -->
+    <main class="workspace">
+
+      <!-- ============================================================ TAB 1: DASHBOARD -->
+      <section class="tab-panel active" id="tab-dashboard" role="tabpanel" aria-labelledby="nav-dashboard">
+        <!-- Empty / Status Banner -->
+        <div class="run-banner" id="dashboard-banner">
+          <div class="run-banner-info">
+            <span class="badge badge-slate" id="dash-run-status">IDLE</span>
+            <h2 class="run-banner-title" id="dash-run-title">No Training Run Selected</h2>
+            <span class="run-banner-meta" id="dash-run-meta">Launch a new run or select an existing run from the top bar.</span>
+          </div>
+          <div class="run-banner-actions">
+            <button class="btn btn-secondary btn-sm" id="btn-dash-open-arena">Watch 3D Arena</button>
+            <button class="btn btn-primary btn-sm" id="btn-dash-new-run">+ New Training Run</button>
+          </div>
+        </div>
+
+        <!-- 6 KPI Cards -->
+        <div class="kpi-grid">
+          <article class="kpi-card" data-accent="cyan">
+            <div class="kpi-top">
+              <span class="kpi-label">Throughput (SPS)</span>
+              <span class="kpi-pill" id="kpi-sps-badge">steps/s</span>
+            </div>
+            <div class="kpi-value" id="kpi-sps">--</div>
+            <div class="kpi-sub" id="kpi-sps-sub">Peak: --</div>
+          </article>
+
+          <article class="kpi-card" data-accent="indigo">
+            <div class="kpi-top">
+              <span class="kpi-label">Total Steps</span>
+              <span class="kpi-pill" id="kpi-mode-badge">soccar</span>
+            </div>
+            <div class="kpi-value" id="kpi-steps">--</div>
+            <div class="kpi-sub" id="kpi-steps-sub">Iter --</div>
+          </article>
+
+          <article class="kpi-card" data-accent="amber">
+            <div class="kpi-top">
+              <span class="kpi-label">Rollout / Update</span>
+              <span class="kpi-pill">ms</span>
+            </div>
+            <div class="kpi-value" id="kpi-timing">-- / --</div>
+            <div class="kpi-split-bar" title="Rollout vs Update ratio">
+              <div class="kpi-split-rollout" id="kpi-rollout-bar" style="width: 50%"></div>
+              <div class="kpi-split-update" id="kpi-update-bar" style="width: 50%"></div>
+            </div>
+          </article>
+
+          <article class="kpi-card" data-accent="emerald">
+            <div class="kpi-top">
+              <span class="kpi-label">Critic EV</span>
+              <span class="kpi-pill">explained var</span>
+            </div>
+            <div class="kpi-value" id="kpi-ev">--</div>
+            <div class="kpi-sub" id="kpi-ev-sub">Value Loss: --</div>
+          </article>
+
+          <article class="kpi-card" data-accent="indigo">
+            <div class="kpi-top">
+              <span class="kpi-label">Policy Entropy</span>
+              <span class="kpi-pill" id="kpi-kl-badge">KL --</span>
+            </div>
+            <div class="kpi-value" id="kpi-entropy">--</div>
+            <div class="kpi-sub" id="kpi-entropy-sub">Policy Loss: --</div>
+          </article>
+
+          <article class="kpi-card" data-accent="rose">
+            <div class="kpi-top">
+              <span class="kpi-label">GPU VRAM / Temp</span>
+              <span class="kpi-pill" id="kpi-gpu-util-badge">--%</span>
+            </div>
+            <div class="kpi-value" id="kpi-gpu">--</div>
+            <div class="kpi-sub" id="kpi-gpu-sub">Temp: --&deg;C</div>
+          </article>
+        </div>
+
+        <!-- Dashboard Main Split: Charts + Live Tuning -->
+        <div class="dashboard-body">
+          <div class="charts-grid">
+            <div class="card chart-card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">SPS &amp; Step Timing</h3>
+                  <p class="card-subtitle">Throughput (left) vs Rollout &amp; Update ms (right)</p>
+                </div>
+                <div class="chart-legend" id="legend-sps"></div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="chart-sps"></canvas>
+              </div>
+            </div>
+
+            <div class="card chart-card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Mean Reward &amp; Breakdown</h3>
+                  <p class="card-subtitle">Total episode reward and active reward components</p>
+                </div>
+                <div class="chart-legend" id="legend-reward"></div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="chart-reward"></canvas>
+              </div>
+            </div>
+
+            <div class="card chart-card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Policy Entropy &amp; Approx KL</h3>
+                  <p class="card-subtitle">Exploration stability &amp; PPO trust-region drift</p>
+                </div>
+                <div class="chart-legend" id="legend-entropy"></div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="chart-entropy"></canvas>
+              </div>
+            </div>
+
+            <div class="card chart-card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Critic EV &amp; Grad Norm</h3>
+                  <p class="card-subtitle">Value accuracy (left) vs global gradient L2 norm (right)</p>
+                </div>
+                <div class="chart-legend" id="legend-critic"></div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="chart-critic"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live Tuning Panel -->
+          <aside class="card tune-panel" id="live-tune-panel">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Live Hyperparameter Tuning</h3>
+                <p class="card-subtitle">Atomic hot-reload via <code>live_tune.json</code> (&lt;0.1ms)</p>
+              </div>
+              <span class="badge badge-emerald" id="tune-status-badge">Ready</span>
+            </div>
+
+            <div class="tune-group">
+              <div class="tune-section-label">Optimization &amp; Exploration</div>
+
+              <div class="tune-control">
+                <div class="tune-row">
+                  <label for="tune-lr-num">Learning Rate</label>
+                  <input type="number" id="tune-lr-num" class="num-input" value="0.0003" step="0.00005" min="0.000001" max="0.05">
+                </div>
+                <input type="range" id="tune-lr-range" class="range-slider" min="-5.5" max="-2" step="0.05" value="-3.52">
+              </div>
+
+              <div class="tune-control">
+                <div class="tune-row">
+                  <label for="tune-ent-num">Entropy Coef</label>
+                  <input type="number" id="tune-ent-num" class="num-input" value="0.01" step="0.001" min="0" max="0.2">
+                </div>
+                <input type="range" id="tune-ent-range" class="range-slider" min="0" max="0.1" step="0.001" value="0.01">
+              </div>
+
+              <div class="tune-control">
+                <div class="tune-row">
+                  <label class="inline-check">
+                    <input type="checkbox" id="tune-target-ent-enable">
+                    <span>Target Entropy</span>
+                  </label>
+                  <input type="number" id="tune-target-ent-num" class="num-input" value="0.50" step="0.05" min="0.05" max="4.5" disabled>
+                </div>
+                <input type="range" id="tune-target-ent-range" class="range-slider" min="0.05" max="3.0" step="0.05" value="0.50" disabled>
+              </div>
+            </div>
+
+            <div class="tune-group">
+              <div class="tune-section-head">
+                <span class="tune-section-label">Reward Weights</span>
+                <div class="tune-presets">
+                  <button type="button" class="chip-btn" data-reward-preset="balanced">Balanced</button>
+                  <button type="button" class="chip-btn" data-reward-preset="offense">Offense</button>
+                  <button type="button" class="chip-btn" data-reward-preset="sparse">Sparse</button>
+                </div>
+              </div>
+
+              <div class="tune-control">
+                <div class="tune-row">
+                  <label for="tune-w-goal-num">Goal (<code>goal</code>)</label>
+                  <input type="number" id="tune-w-goal-num" class="num-input" value="10.0" step="0.5" min="0" max="50">
+                </div>
+                <input type="range" id="tune-w-goal-range" class="range-slider" min="0" max="25" step="0.5" value="10.0">
+              </div>
+
+              <div class="tune-control">
+                <div class="tune-row">
+                  <label for="tune-w-touch-num">Ball Touch (<code>touch</code>)</label>
+                  <input type="number" id="tune-w-touch-num" class="num-input" value="1.0" step="0.1" min="0" max="10">
+                </div>
+                <input type="range" id="tune-w-touch-range" class="range-slider" min="0" max="5" step="0.1" value="1.0">
+              </div>
+
+              <div class="tune-control">
+                <div class="tune-row">
+                  <label for="tune-w-vel-num">Vel to Ball (<code>vel_to_ball</code>)</label>
+                  <input type="number" id="tune-w-vel-num" class="num-input" value="0.2" step="0.05" min="0" max="5">
+                </div>
+                <input type="range" id="tune-w-vel-range" class="range-slider" min="0" max="2" step="0.05" value="0.2">
+              </div>
+
+              <div class="tune-control">
+                <div class="tune-row">
+                  <label for="tune-w-btg-num">Ball to Goal (<code>ball_to_goal</code>)</label>
+                  <input type="number" id="tune-w-btg-num" class="num-input" value="0.5" step="0.05" min="0" max="5">
+                </div>
+                <input type="range" id="tune-w-btg-range" class="range-slider" min="0" max="2.5" step="0.05" value="0.5">
+              </div>
+
+              <div class="tune-control">
+                <div class="tune-row">
+                  <label for="tune-w-face-num">Face Ball (<code>face_ball</code>)</label>
+                  <input type="number" id="tune-w-face-num" class="num-input" value="0.0" step="0.05" min="0" max="2">
+                </div>
+                <input type="range" id="tune-w-face-range" class="range-slider" min="0" max="1" step="0.05" value="0.0">
+              </div>
+            </div>
+
+            <div class="tune-footer">
+              <button type="button" class="btn btn-primary btn-block" id="btn-apply-tune">
+                Apply Live Tuning
+              </button>
+              <div class="tune-meta" id="tune-last-applied">No live adjustments sent yet.</div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ============================================================ TAB 2: LAUNCH & CONFIG -->
+      <section class="tab-panel" id="tab-launch" role="tabpanel" aria-labelledby="nav-launch">
+        <div class="launch-layout">
+          <div class="launch-forms">
+            <!-- Game Mode & Environment -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Game Mode &amp; Environment</h3>
+                  <p class="card-subtitle">Select Rocket League mode, team format, and GPU simulation batching</p>
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="field">
+                  <label for="cfg-name">Run Name</label>
+                  <input type="text" id="cfg-name" class="text-input" placeholder="e.g. soccar-2v2-muon" value="eclipse-v3-run">
+                </div>
+                <div class="field">
+                  <label for="cfg-meshes">Collision Meshes Directory</label>
+                  <input type="text" id="cfg-meshes" class="text-input mono" placeholder="Path to .cmf collision meshes">
+                </div>
+              </div>
+
+              <div class="field">
+                <label>Game Mode</label>
+                <div class="pill-grid mode-pills" id="cfg-mode-pills">
+                  <button type="button" class="pill-btn active" data-mode="soccar">
+                    <span class="pill-dot" style="background:#38bdf8"></span>Soccar
+                  </button>
+                  <button type="button" class="pill-btn" data-mode="heatseeker">
+                    <span class="pill-dot" style="background:#a855f7"></span>Heatseeker
+                  </button>
+                  <button type="button" class="pill-btn" data-mode="hoops">
+                    <span class="pill-dot" style="background:#fb923c"></span>Hoops
+                  </button>
+                  <button type="button" class="pill-btn" data-mode="snowday">
+                    <span class="pill-dot" style="background:#67e8f9"></span>Snowday
+                  </button>
+                  <button type="button" class="pill-btn" data-mode="dropshot">
+                    <span class="pill-dot" style="background:#fbbf24"></span>Dropshot
+                  </button>
+                  <button type="button" class="pill-btn" data-mode="rumble">
+                    <span class="pill-dot" style="background:#34d399"></span>Rumble
+                  </button>
+                </div>
+              </div>
+
+              <div class="field">
+                <label>Team Size</label>
+                <div class="team-row">
+                  <div class="segmented" id="cfg-team-pills">
+                    <button type="button" class="seg-btn active" data-team="1">1v1</button>
+                    <button type="button" class="seg-btn" data-team="2">2v2</button>
+                    <button type="button" class="seg-btn" data-team="3">3v3</button>
+                    <button type="button" class="seg-btn" data-team="custom">Custom</button>
+                  </div>
+                  <div class="custom-team-inputs hidden" id="cfg-custom-team-wrap">
+                    <label class="mini-field">
+                      <span>n_blue</span>
+                      <input type="number" id="cfg-n-blue" class="num-input" value="2" min="1" max="4">
+                    </label>
+                    <label class="mini-field">
+                      <span>n_cars</span>
+                      <input type="number" id="cfg-n-cars" class="num-input" value="4" min="2" max="8">
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-row-4">
+                <div class="field">
+                  <label for="cfg-sims">Parallel Sims</label>
+                  <input type="number" id="cfg-sims" class="text-input mono" value="2048" min="16" max="65536" step="64">
+                </div>
+                <div class="field">
+                  <label for="cfg-batch">Batch Size</label>
+                  <input type="number" id="cfg-batch" class="text-input mono" value="100000" min="4096" max="2000000" step="4096">
+                </div>
+                <div class="field">
+                  <label for="cfg-minibatch">Minibatch</label>
+                  <input type="number" id="cfg-minibatch" class="text-input mono" value="12500" min="512" max="250000" step="500">
+                </div>
+                <div class="field">
+                  <label for="cfg-iterations">Iterations</label>
+                  <input type="number" id="cfg-iterations" class="text-input mono" value="5000" min="1" max="1000000" step="100">
+                </div>
+              </div>
+            </div>
+
+            <!-- Collapsible Mutators Card -->
+            <details class="card collapsible-card" id="mutators-section">
+              <summary class="collapsible-summary">
+                <div>
+                  <h3 class="card-title">Physics Mutators</h3>
+                  <p class="card-subtitle">Gravity, ball physics, boost rules, and demolition sensitivity</p>
+                </div>
+                <div class="summary-right">
+                  <span class="badge badge-slate" id="mutators-badge">Default</span>
+                  <svg class="chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="m6 8 4 4 4-4"/>
+                  </svg>
+                </div>
+              </summary>
+              <div class="collapsible-body">
+                <div class="form-row-3">
+                  <div class="field">
+                    <div class="tune-row">
+                      <label for="mut-gravity">Gravity Scale</label>
+                      <span class="mono-stat" id="mut-gravity-val">1.00x</span>
+                    </div>
+                    <input type="range" id="mut-gravity" class="range-slider" min="0.25" max="2.5" step="0.05" value="1.0">
+                  </div>
+                  <div class="field">
+                    <div class="tune-row">
+                      <label for="mut-ball-size">Ball Size</label>
+                      <span class="mono-stat" id="mut-ball-size-val">1.00x</span>
+                    </div>
+                    <input type="range" id="mut-ball-size" class="range-slider" min="0.5" max="2.0" step="0.05" value="1.0">
+                  </div>
+                  <div class="field">
+                    <div class="tune-row">
+                      <label for="mut-bounciness">Bounciness</label>
+                      <span class="mono-stat" id="mut-bounciness-val">1.00x</span>
+                    </div>
+                    <input type="range" id="mut-bounciness" class="range-slider" min="0.4" max="2.0" step="0.05" value="1.0">
+                  </div>
+                </div>
+                <div class="form-row-2">
+                  <label class="toggle-card">
+                    <div>
+                      <span class="toggle-title">Infinite Boost</span>
+                      <span class="toggle-desc">All cars stay at 100 boost continuously</span>
+                    </div>
+                    <input type="checkbox" id="mut-inf-boost" class="switch-input">
+                  </label>
+                  <div class="field">
+                    <label for="mut-demo-mode">Demolition Mode</label>
+                    <select id="mut-demo-mode" class="select-control">
+                      <option value="default">Default (Supersonic)</option>
+                      <option value="on_contact">On Contact</option>
+                      <option value="disabled">Disabled</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </details>
+
+            <!-- Architecture & Optimizer -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Policy Architecture &amp; Optimizer</h3>
+                  <p class="card-subtitle">Select backbone preset, precision, and PPO training accelerators</p>
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="field">
+                  <label>Architecture Preset</label>
+                  <div class="segmented" id="cfg-arch-pills">
+                    <button type="button" class="seg-btn active" data-arch="mlp">MLP</button>
+                    <button type="button" class="seg-btn" data-arch="res-swiglu">Res-SwiGLU</button>
+                    <button type="button" class="seg-btn" data-arch="attention">Entity Attn</button>
+                    <button type="button" class="seg-btn" data-arch="gru">GRU</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Optimizer</label>
+                  <div class="segmented" id="cfg-opt-pills">
+                    <button type="button" class="seg-btn active" data-opt="muon">Muon</button>
+                    <button type="button" class="seg-btn" data-opt="adamw">AdamW</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-row-4">
+                <div class="field">
+                  <label for="cfg-hidden">Hidden Width</label>
+                  <select id="cfg-hidden" class="select-control">
+                    <option value="256">256</option>
+                    <option value="512" selected>512</option>
+                    <option value="768">768</option>
+                    <option value="1024">1024</option>
+                    <option value="1536">1536</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cfg-shared-layers">Shared Layers</label>
+                  <select id="cfg-shared-layers" class="select-control">
+                    <option value="0">0 (Separate)</option>
+                    <option value="1">1 Shared</option>
+                    <option value="2" selected>2 Shared</option>
+                    <option value="3">3 Shared</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cfg-activation">Activation</label>
+                  <select id="cfg-activation" class="select-control">
+                    <option value="relu">ReLU</option>
+                    <option value="silu" selected>SiLU</option>
+                    <option value="gelu">GELU</option>
+                    <option value="swiglu">SwiGLU</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cfg-norm">Normalization</label>
+                  <select id="cfg-norm" class="select-control">
+                    <option value="none">None</option>
+                    <option value="layernorm">LayerNorm</option>
+                    <option value="rmsnorm" selected>RMSNorm</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="toggle-grid">
+                <label class="toggle-card">
+                  <div>
+                    <span class="toggle-title">FP8 Precision</span>
+                    <span class="toggle-desc">Tensor Core FP8 linear layers</span>
+                  </div>
+                  <input type="checkbox" id="cfg-fp8" class="switch-input">
+                </label>
+                <label class="toggle-card">
+                  <div>
+                    <span class="toggle-title">Play-Ahead</span>
+                    <span class="toggle-desc">Overlap rollout &amp; update streams</span>
+                  </div>
+                  <input type="checkbox" id="cfg-play-ahead" class="switch-input" checked>
+                </label>
+                <label class="toggle-card">
+                  <div>
+                    <span class="toggle-title">Action Mask</span>
+                    <span class="toggle-desc">Mask impossible jump/air actions</span>
+                  </div>
+                  <input type="checkbox" id="cfg-mask-actions" class="switch-input" checked>
+                </label>
+                <label class="toggle-card">
+                  <div>
+                    <span class="toggle-title">EMA Weights</span>
+                    <span class="toggle-desc">Exponential moving average (0.995)</span>
+                  </div>
+                  <input type="checkbox" id="cfg-ema" class="switch-input">
+                </label>
+              </div>
+            </div>
+
+            <!-- Start Situation Mix -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Start-Situation Mix</h3>
+                  <p class="card-subtitle">Blend specialized reset situations with standard kickoffs</p>
+                </div>
+                <span class="badge badge-cyan" id="starts-kickoff-badge">Kickoffs: 60%</span>
+              </div>
+
+              <div class="starts-bar" id="starts-visual-bar" aria-label="Start situation distribution"></div>
+
+              <div class="starts-grid">
+                <div class="tune-control">
+                  <div class="tune-row">
+                    <label for="start-air">Aerials (<code>air</code>)</label>
+                    <span class="mono-stat" id="start-air-val">15%</span>
+                  </div>
+                  <input type="range" id="start-air" class="range-slider" min="0" max="60" step="5" value="15">
+                </div>
+                <div class="tune-control">
+                  <div class="tune-row">
+                    <label for="start-wall">Wall Play (<code>wall</code>)</label>
+                    <span class="mono-stat" id="start-wall-val">10%</span>
+                  </div>
+                  <input type="range" id="start-wall" class="range-slider" min="0" max="60" step="5" value="10">
+                </div>
+                <div class="tune-control">
+                  <div class="tune-row">
+                    <label for="start-shot">Shooting (<code>shot</code>)</label>
+                    <span class="mono-stat" id="start-shot-val">10%</span>
+                  </div>
+                  <input type="range" id="start-shot" class="range-slider" min="0" max="60" step="5" value="10">
+                </div>
+                <div class="tune-control">
+                  <div class="tune-row">
+                    <label for="start-dribble">Dribble (<code>dribble</code>)</label>
+                    <span class="mono-stat" id="start-dribble-val">5%</span>
+                  </div>
+                  <input type="range" id="start-dribble" class="range-slider" min="0" max="60" step="5" value="5">
+                </div>
+                <div class="tune-control">
+                  <div class="tune-row">
+                    <label for="start-random">Random Chaos (<code>random</code>)</label>
+                    <span class="mono-stat" id="start-random-val">0%</span>
+                  </div>
+                  <input type="range" id="start-random" class="range-slider" min="0" max="60" step="5" value="0">
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sticky Right Column: Live Parameter & VRAM Estimator -->
+          <aside class="launch-sidebar">
+            <div class="card estimator-card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Live Parameter &amp; VRAM Gauge</h3>
+                  <p class="card-subtitle">Real-time estimate via <code>/api/estimate</code></p>
+                </div>
+                <span class="badge badge-indigo" id="est-status-pill">Synced</span>
+              </div>
+
+              <div class="gauge-wrap">
+                <svg class="vram-gauge-svg" viewBox="0 0 220 132" aria-label="Estimated VRAM Gauge">
+                  <path class="gauge-track" d="M 24 114 A 86 86 0 0 1 196 114" fill="none" stroke-width="14" stroke-linecap="round"/>
+                  <path class="gauge-fill" id="vram-gauge-arc" d="M 24 114 A 86 86 0 0 1 196 114" fill="none" stroke-width="14" stroke-linecap="round" stroke-dasharray="270.18" stroke-dashoffset="270.18"/>
+                </svg>
+                <div class="gauge-center">
+                  <div class="gauge-value" id="est-vram-total">-- MB</div>
+                  <div class="gauge-label" id="est-vram-cap">of -- MB GPU VRAM</div>
+                </div>
+              </div>
+
+              <div class="est-metrics-grid">
+                <div class="est-stat">
+                  <span class="est-stat-label">Parameters</span>
+                  <span class="est-stat-val" id="est-params">--</span>
+                </div>
+                <div class="est-stat">
+                  <span class="est-stat-label">Sim VRAM</span>
+                  <span class="est-stat-val" id="est-vram-sim">-- MB</span>
+                </div>
+                <div class="est-stat">
+                  <span class="est-stat-label">Model &amp; Batch</span>
+                  <span class="est-stat-val" id="est-vram-model">-- MB</span>
+                </div>
+              </div>
+
+              <div class="warnings-box hidden" id="est-warnings"></div>
+
+              <div class="cli-box-wrap">
+                <div class="cli-box-head">
+                  <span>Generated CLI Command</span>
+                  <button type="button" class="chip-btn" id="btn-copy-cli">Copy</button>
+                </div>
+                <pre class="cli-code" id="est-cli">python examples/train.py --sims 2048 ...</pre>
+              </div>
+
+              <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-start-training">
+                <svg viewBox="0 0 20 20" fill="currentColor" width="16" height="16">
+                  <path d="M6.3 4.1A1 1 0 0 0 4.8 5v10a1 1 0 0 0 1.5.86l8.6-5a1 1 0 0 0 0-1.72l-8.6-5z"/>
+                </svg>
+                Start Training
+              </button>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ============================================================ TAB 3: 3D ARENA -->
+      <section class="tab-panel" id="tab-arena" role="tabpanel" aria-labelledby="nav-arena">
+        <div class="card arena-toolbar-card">
+          <div class="arena-toolbar">
+            <div class="arena-toolbar-group">
+              <span class="toolbar-label">Mode</span>
+              <div class="segmented" id="arena-mode-pills">
+                <button type="button" class="seg-btn active" data-arena-mode="soccar">Soccar</button>
+                <button type="button" class="seg-btn" data-arena-mode="heatseeker">Heatseeker</button>
+                <button type="button" class="seg-btn" data-arena-mode="hoops">Hoops</button>
+                <button type="button" class="seg-btn" data-arena-mode="snowday">Snowday</button>
+                <button type="button" class="seg-btn" data-arena-mode="dropshot">Dropshot</button>
+                <button type="button" class="seg-btn" data-arena-mode="rumble">Rumble</button>
+              </div>
+              <select id="arena-team-size" class="select-control select-sm" aria-label="Preview team size">
+                <option value="1">1v1</option>
+                <option value="2" selected>2v2</option>
+                <option value="3">3v3</option>
+              </select>
+            </div>
+
+            <div class="arena-toolbar-group">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-preview-start">Start Live Preview</button>
+              <button type="button" class="btn btn-danger-soft btn-sm hidden" id="btn-preview-stop">Stop Preview</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-arena-attach">Attach to Active Run</button>
+            </div>
+
+            <div class="arena-toolbar-group">
+              <span class="toolbar-label">Camera</span>
+              <div class="segmented" id="arena-cam-pills">
+                <button type="button" class="seg-btn active" data-cam="orbital">Orbital</button>
+                <button type="button" class="seg-btn" data-cam="ball">Ball Cam</button>
+                <button type="button" class="seg-btn" data-cam="top">Top-Down</button>
+                <button type="button" class="seg-btn" data-cam="follow">Car Follow</button>
+              </div>
+              <select id="arena-car-select" class="select-control select-sm hidden" aria-label="Car to follow">
+                <option value="0">Car 0 (Blue)</option>
+                <option value="1">Car 1 (Orange)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="arena-stage" id="arena-stage">
+          <canvas id="arena-canvas"></canvas>
+
+          <!-- Fallback notice if viewer3d.js isn't loaded -->
+          <div class="arena-fallback hidden" id="arena-fallback">
+            <div class="arena-fallback-card">
+              <h3>3D Viewer Module Not Loaded</h3>
+              <p><code>viewer3d.js</code> (<code>window.EclipseArenaViewer</code>) was not detected. Telemetry HUD and SSE frame streaming remain active.</p>
+            </div>
+          </div>
+
+          <!-- Pro Rocket League HUD Overlay -->
+          <div class="arena-hud">
+            <!-- Top Center Scoreboard -->
+            <div class="hud-scoreboard">
+              <div class="hud-team hud-blue">
+                <span class="hud-team-label">BLUE</span>
+                <span class="hud-score" id="hud-score-blue">0</span>
+              </div>
+              <div class="hud-center-meta">
+                <span class="hud-clock" id="hud-clock">0:00</span>
+                <span class="hud-mode-tag" id="hud-mode-tag">SOCCAR</span>
+              </div>
+              <div class="hud-team hud-orange">
+                <span class="hud-score" id="hud-score-orange">0</span>
+                <span class="hud-team-label">ORANGE</span>
+              </div>
+            </div>
+
+            <!-- Top Right Stream Pill -->
+            <div class="hud-stream-pill" id="hud-stream-pill">
+              <span class="status-dot" id="hud-stream-dot"></span>
+              <span id="hud-stream-source">Idle (Attract)</span>
+              <span class="sep-dot">&middot;</span>
+              <span class="mono-stat" id="hud-stream-hz">0 Hz</span>
+            </div>
+
+            <!-- Mode-Specific HUD Strip (Dropshot / Heatseeker) -->
+            <div class="hud-mode-widget hidden" id="hud-dropshot">
+              <span class="hud-widget-title">DROPSHOT FLOOR</span>
+              <span class="hud-ds-stat blue">Blue Dmg: <strong id="hud-ds-blue-dmg">0</strong> &middot; Pit: <strong id="hud-ds-blue-pit">0</strong></span>
+              <span class="sep-dot">|</span>
+              <span class="hud-ds-stat orange">Orange Dmg: <strong id="hud-ds-orange-dmg">0</strong> &middot; Pit: <strong id="hud-ds-orange-pit">0</strong></span>
+              <span class="sep-dot">|</span>
+              <span class="hud-ds-stat">Ball Charge: <strong id="hud-ds-charge">0</strong></span>
+            </div>
+
+            <div class="hud-mode-widget hidden" id="hud-heatseeker">
+              <span class="hud-widget-title">HEATSEEKER</span>
+              <span>Target: <strong id="hud-hs-target">Neutral</strong></span>
+              <span class="sep-dot">|</span>
+              <span>Ball Speed: <strong id="hud-hs-speed">0 uu/s</strong></span>
+            </div>
+
+            <!-- Bottom Per-Car Telemetry Panels -->
+            <div class="hud-cars-row">
+              <div class="hud-cars-col" id="hud-cars-blue"></div>
+              <div class="hud-cars-col align-right" id="hud-cars-orange"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ TAB 4: LEAGUE & EXPORT -->
+      <section class="tab-panel" id="tab-league" role="tabpanel" aria-labelledby="nav-league">
+        <div class="league-top-row">
+          <div class="card chart-card league-chart-card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Bradley-Terry Elo Progression</h3>
+                <p class="card-subtitle">Skill rating trajectory across saved self-play checkpoints</p>
+              </div>
+              <div class="card-actions">
+                <div class="chart-legend" id="legend-elo"></div>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-league">Refresh</button>
+              </div>
+            </div>
+            <div class="chart-canvas-wrap chart-tall">
+              <canvas id="chart-elo"></canvas>
+            </div>
+          </div>
+
+          <div class="league-stats-col">
+            <div class="card stat-tile">
+              <span class="kpi-label">Peak Checkpoint Elo</span>
+              <div class="kpi-value accent-cyan" id="league-peak-elo">--</div>
+              <div class="kpi-sub" id="league-peak-name">No league ratings yet</div>
+            </div>
+            <div class="card stat-tile">
+              <span class="kpi-label">Saved Checkpoints</span>
+              <div class="kpi-value" id="league-ckpt-count">0</div>
+              <div class="kpi-sub" id="league-total-size">0.0 MB total</div>
+            </div>
+            <div class="card stat-tile">
+              <span class="kpi-label">Head-to-Head Matchups</span>
+              <div class="kpi-value accent-emerald" id="league-matchup-count">0</div>
+              <div class="kpi-sub" id="league-matchup-sub">Evaluated pairs</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Checkpoints &amp; 1-Click RLBot v5 Export</h3>
+              <p class="card-subtitle">Inspect checkpoint performance and package self-contained RLBot v5 bundles (.zip)</p>
+            </div>
+            <span class="badge badge-slate" id="league-run-badge">No run selected</span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table" id="checkpoints-table">
+              <thead>
+                <tr>
+                  <th>Checkpoint</th>
+                  <th>Step</th>
+                  <th>Size</th>
+                  <th>Modified</th>
+                  <th>Elo</th>
+                  <th>Winrate / Eval</th>
+                  <th class="text-right">RLBot v5 Export</th>
+                </tr>
+              </thead>
+              <tbody id="checkpoints-tbody">
+                <tr class="empty-row">
+                  <td colspan="7">Select a training run to inspect saved checkpoints and export RLBot v5 bots.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ TAB 5: BENCHMARKS & LOGS -->
+      <section class="tab-panel" id="tab-benchmarks" role="tabpanel" aria-labelledby="nav-benchmarks">
+        <div class="bench-layout">
+          <!-- GPU Benchmark Runner -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">GPU Throughput Benchmark</h3>
+                <p class="card-subtitle">Measure raw physics &amp; PPO training steps/sec on this GPU</p>
+              </div>
+              <span class="badge badge-slate" id="bench-status-badge">Idle</span>
+            </div>
+
+            <div class="bench-controls">
+              <div class="field">
+                <label for="bench-mode">Mode</label>
+                <select id="bench-mode" class="select-control">
+                  <option value="soccar">Soccar</option>
+                  <option value="heatseeker">Heatseeker</option>
+                  <option value="hoops">Hoops</option>
+                  <option value="snowday">Snowday</option>
+                  <option value="dropshot">Dropshot</option>
+                  <option value="rumble">Rumble</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="bench-team">Team Size</label>
+                <select id="bench-team" class="select-control">
+                  <option value="1">1v1</option>
+                  <option value="2">2v2</option>
+                  <option value="3">3v3</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="bench-sims">Sims</label>
+                <input type="number" id="bench-sims" class="text-input mono" value="2048" min="64" max="32768" step="64">
+              </div>
+              <div class="field bench-action-field">
+                <button type="button" class="btn btn-primary" id="btn-bench-start">Run Benchmark</button>
+              </div>
+            </div>
+
+            <div class="bench-progress hidden" id="bench-progress">
+              <div class="bench-progress-bar"></div>
+              <span class="bench-progress-text" id="bench-progress-text">Running GPU benchmark...</span>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table" id="bench-table">
+                <thead>
+                  <tr>
+                    <th>Benchmark / Config</th>
+                    <th>SPS</th>
+                    <th>Sim / Rollout</th>
+                    <th>Update</th>
+                    <th>VRAM</th>
+                    <th>Notes</th>
+                  </tr>
+                </thead>
+                <tbody id="bench-tbody">
+                  <tr class="empty-row">
+                    <td colspan="6">No benchmark results yet. Click "Run Benchmark" to measure GPU performance.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Live Terminal Log Console -->
+          <div class="card log-card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Live Training Log Console</h3>
+                <p class="card-subtitle">Real-time stdout/stderr stream from the selected run</p>
+              </div>
+              <div class="log-controls">
+                <input type="search" id="log-filter" class="text-input input-sm" placeholder="Filter logs...">
+                <label class="inline-check">
+                  <input type="checkbox" id="log-autoscroll" checked>
+                  <span>Auto-scroll</span>
+                </label>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-log-copy">Copy</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-log-clear">Clear</button>
+              </div>
+            </div>
+            <div class="log-console" id="log-console" role="log" aria-live="polite">
+              <div class="log-empty">No log output yet. Start or select a training run to stream live logs.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <!-- Scripts: Zero CDN, strict load order (charts -> viewer3d -> app) -->
+  <script src="charts.js"></script>
+  <script src="viewer3d.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
