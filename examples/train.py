@@ -14,7 +14,7 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from eclipse_rl import Env, OpponentPool, PPO, PPOConfig, Starts, TrainLog, find_sims, init_distributed  # noqa: E402
+from eclipse_rl import Env, ExtObs, OpponentPool, PPO, PPOConfig, Starts, TrainLog, find_sims, init_distributed  # noqa: E402
 
 
 def main():
@@ -27,6 +27,24 @@ def main():
     ap.add_argument("--minibatch", type=int, default=12_500, help="samples per gradient step")
     ap.add_argument("--shared-layers", type=int, default=0,
                     help="hidden layers (of 3) that policy and critic use together: faster, see docs/training.md")
+    ap.add_argument("--activation", default="relu", choices=["relu", "silu", "gelu", "swiglu"])
+    ap.add_argument("--norm", default="none", choices=["none", "layernorm", "rmsnorm"])
+    ap.add_argument("--residual", action="store_true", help="residual skip connections on equal-width hidden layers")
+    ap.add_argument("--attention-dim", type=int, default=0, help=">0 enables entity attention over ball, cars, and boost pads")
+    ap.add_argument("--attention-heads", type=int, default=4)
+    ap.add_argument("--optimizer", default="adam", choices=["adam", "muon"])
+    ap.add_argument("--muon-lr", type=float, default=0.02, help="Muon learning rate for 2D matrix weights")
+    ap.add_argument("--target-entropy", type=float, default=None, help="adaptive entropy bonus target (e.g. 0.5)")
+    ap.add_argument("--mask-actions", action="store_true", help="mask impossible jump/air actions")
+    ap.add_argument("--play-ahead", action="store_true", help="overlap next rollout & current update on two CUDA streams")
+    ap.add_argument("--ext-obs", action="store_true",
+                    help="use ExtObs (continuous boost pad cooldowns and jump/flip/handbrake timers)")
+    ap.add_argument("--latency", type=int, default=0,
+                    help="action latency in physics ticks (e.g. 1 to match RLBot input delay)")
+    ap.add_argument("--lr-end", type=float, default=None, help="cosine decay target learning rate")
+    ap.add_argument("--ent-end", type=float, default=None, help="linear decay target entropy coefficient")
+    ap.add_argument("--schedule-steps", type=int, default=0, help="agent steps for lr/entropy schedules")
+    ap.add_argument("--ema", type=float, default=0.0, help="EMA weight decay (e.g. 0.995, 0 = off)")
     ap.add_argument("--iterations", type=int, default=1_000_000)
     ap.add_argument("--out", default="runs/default")
     ap.add_argument("--save-every", type=int, default=100)
@@ -35,6 +53,8 @@ def main():
     ap.add_argument("--no-touch", type=float, default=0.0, help="end an episode after so many seconds without a touch")
     ap.add_argument("--old-opponents", type=float, default=0.0,
                     help="share of the matches against older versions of the agent, e.g. 0.2")
+    ap.add_argument("--pfsp", type=float, default=0.0,
+                    help="PFSP exponent for --old-opponents (e.g. 2.0 samples harder snapshots more often)")
     ap.add_argument("--starts", default=None,
                     help="start situations and their shares, e.g. air=0.2,wall=0.1,shot=0.1 (rest: kickoffs)")
     ap.add_argument("--tensorboard", action="store_true", help="also log for TensorBoard (pip install tensorboard)")
@@ -50,11 +70,18 @@ def main():
     torch.manual_seed(args.seed)
 
     modes = [int(m) for m in args.modes.split(",")]
-    cfg = PPOConfig(batch_size=args.batch, minibatch_size=args.minibatch, shared_layers=args.shared_layers)
+    cfg = PPOConfig(batch_size=args.batch, minibatch_size=args.minibatch, shared_layers=args.shared_layers,
+                    activation=args.activation, norm=args.norm, residual=args.residual,
+                    attention_dim=args.attention_dim, attention_heads=args.attention_heads,
+                    optimizer=args.optimizer, muon_lr=args.muon_lr, target_entropy=args.target_entropy,
+                    mask_actions=args.mask_actions, play_ahead=args.play_ahead,
+                    lr_end=args.lr_end, ent_coef_end=args.ent_end,
+                    schedule_steps=args.schedule_steps, ema_decay=args.ema)
 
     def make_envs(n_sims):
         return [Env(args.meshes, n_sims, team_size=m, tick_skip=args.tick_skip, no_touch_seconds=args.no_touch,
-                    seed=args.seed + 1000 * m + 100_003 * dist.rank, starts=starts) for m in modes]
+                    seed=args.seed + 1000 * m + 100_003 * dist.rank, starts=starts,
+                    obs_builder=ExtObs() if args.ext_obs else None, latency=args.latency) for m in modes]
 
     if args.sims == "auto":
         report = (lambda n, sps: print(f"{n:6d} matches per mode: {sps:>9,.0f} steps/s", flush=True)) if dist.is_main else None
@@ -63,7 +90,7 @@ def main():
     else:
         sims = int(args.sims)
     envs = make_envs(sims)
-    pool = OpponentPool(args.old_opponents, seed=args.seed) if args.old_opponents > 0 else None
+    pool = OpponentPool(args.old_opponents, seed=args.seed, pfsp=args.pfsp) if args.old_opponents > 0 else None
     ppo = PPO(envs, cfg, dist=dist, opponents=pool)
     if args.resume:
         ppo.load(args.resume)

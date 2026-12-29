@@ -307,3 +307,6 @@ def test_predict_ball_live_matches_predict_ball(meshes):
     sim.predict_ball_live(out_masked, n_steps=n_steps, tick_skip=8, dirty_mask=dirty)
     assert (out_masked[dirty] - ref[dirty]).abs().max().item() < 1e-2
     assert (out_masked[~dirty] == -999.0).all()
+
+    with pytest.raises(ValueError, match="device"):
+        sim.predict_ball_live(torch.empty((N, n_steps, 6), device="cpu"), n_steps=n_steps)

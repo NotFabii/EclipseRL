@@ -180,3 +180,44 @@ def test_bot_process_answers_rlbot(meshes, bot_folder):
         process.kill()
         print(process.stdout.read().decode(errors="replace"))
         server.close()
+
+
+@pytest.mark.parametrize("activation, norm", [("silu", "rmsnorm"), ("gelu", "layernorm")])
+def test_export_with_norms_activations_and_ext_obs(tmp_path, activation, norm):
+    from eclipse_rl import ExtObs
+
+    torch.manual_seed(9)
+    n_obs = ExtObs(3, "cpu").size()
+    net = ActorCritic(n_obs, 90, (48, 32), shared_layers=1, activation=activation, norm=norm)
+    ck = tmp_path / "ext.pt"
+    torch.save({"net": net.state_dict(), "cfg": {"activation": activation, "norm": norm}}, ck)
+    folder = export_rlbot(str(ck), str(tmp_path / "bot"), name="ExtBot")
+    agent = load_agent(folder)
+    assert agent.obs_kind == "ext" and agent.activation == activation and agent.norm == norm
+    x = torch.randn(4, n_obs)
+    want = net.logits_and_value(x, critic=False)[0].detach().numpy()
+    got = np.stack([agent.policy(row) for row in x.numpy()])
+    assert np.allclose(got, want, atol=1e-4)
+
+
+@pytest.mark.parametrize("att_dim", [0, 32])
+def test_export_swiglu_residual_attention_and_mask(tmp_path, att_dim):
+    from eclipse_rl import DefaultObs
+
+    torch.manual_seed(17)
+    n_obs = DefaultObs(3, "cpu").size()
+    cfg = dict(hidden=(48, 48), shared_layers=1, activation="swiglu", norm="rmsnorm",
+               residual=True, attention_dim=att_dim, attention_heads=4, mask_actions=True)
+    net = ActorCritic(n_obs, 90, **cfg)
+    ck = tmp_path / "adv.pt"
+    torch.save({"net": net.state_dict(), "cfg": cfg}, ck)
+    folder = export_rlbot(str(ck), str(tmp_path / f"bot_{att_dim}"), name="AdvBot")
+    agent = load_agent(folder)
+    x = torch.randn(4, n_obs)
+    x[:, 51 + 19 * 2:] = 0.0  # empty car slots (1v1)
+    x[0, 67] = 1.0            # on ground
+    x[1, 67] = 0.0; x[1, 68] = 0.0; x[1, 53] = 0.3; x[1, 59] = 1.0  # air no flip
+    x[2, 67] = 0.0; x[2, 68] = 0.0; x[2, 53] = 0.01; x[2, 59] = -0.9  # roof recovery
+    want = net.logits_and_value(x, critic=False)[0].detach().numpy()
+    got = np.stack([agent.policy(row) for row in x.numpy()])
+    assert np.allclose(got, want, atol=1e-4)

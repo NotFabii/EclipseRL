@@ -48,9 +48,9 @@ SKY, SUN = vec(0.006, 0.010, 0.026), unit(vec(0.35, 0.25, 1.0))
 @torch.no_grad()
 def simulate(args):
     """Plays all matches; returns one tensor per quantity with the frames in the first dimension."""
-    ck = torch.load(args.ckpt, map_location=DEV)
+    ck = torch.load(args.ckpt, map_location=DEV, weights_only=True)
     env = Env(args.meshes, args.cols * args.rows, team_size=args.team, tick_skip=1, seed=args.seed)
-    net = ActorCritic.from_weights(ck["net"]).to(DEV)
+    net = ActorCritic.from_weights(ck["net"], ck.get("cfg")).to(DEV)
     torch.manual_seed(args.seed)
     obs, warm = env.reset(), int(args.warmup * 120)
     out, scored = [], torch.zeros(env.n_sims, dtype=torch.long, device=DEV)

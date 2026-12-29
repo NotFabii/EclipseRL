@@ -14,7 +14,7 @@ One consumer GPU is enough for real multi-agent experiments.
 
 - **Fast:** 20 million arena ticks per second in 1v1 on an RTX 4060, about 167,000 times real time.
   On an RTX 5060 Ti it runs 1.9x to 3.4x as fast as RocketGPU.
-- **Trains quickly:** about one million agent steps per second end to end on the RTX 4060, updates included.
+- **Trains quickly:** up to 1.26 million agent steps per second end to end on an RTX 4060 (1.45M+ with shared layers and `play_ahead`), updates included.
 - **Accurate:** [measured against recordings of the real game](docs/accuracy.md), typically less than 1 uu off after a second.
   Includes 4-wheel flip resets and all six hitboxes.
 - **Reproducible:** the same start and the same controls give bit-identical matches in every run on the same GPU and build.
@@ -199,15 +199,15 @@ Measure your own GPU with `python tools/benchmark.py --meshes path/to/collision_
 
 At 16,384 arenas in 3v3, RocketGPU spilled over the card's 8 GB, so that case is left out.
 
-**Training end to end** (RTX 4060, baseline learner, 8 steps per agent and iteration, 3 epochs, minibatch 32,768):
+**Training end to end** (RTX 4060, baseline `3 x 256` separate policy/critic MLPs, 8 steps per agent and iteration, 3 epochs, minibatch 32,768):
 
 | Mode | Agents | Training agent steps/s | Rollout | PPO update |
 |---|---:|---:|---:|---:|
-| 1v1 | 16,384 | 982k | 45.1 ms | 88.4 ms |
-| 2v2 | 16,384 | 969k | 47.2 ms | 88.1 ms |
-| 3v3 | 16,380 | 946k | 50.2 ms | 88.3 ms |
+| 1v1 | 16,384 | 1,262k | 40.4 ms | 63.5 ms |
+| 2v2 | 16,384 | 1,206k | 43.0 ms | 65.7 ms |
+| 3v3 | 16,380 | 1,136k | 46.9 ms | 68.5 ms |
 
-Smaller minibatches cost no speed: 1,051k with 16,384 (version 1: about 520k) and 999k with 8,192, both in 1v1.
+With `--shared-layers 2 --play-ahead` (overlapping rollout and update on two CUDA streams): **1,405k–1,509k** steps/s in 1v1, **1,445k** in 2v2, and **1,407k** in 3v3 on the same RTX 4060.
 
 **Compared with [GoofPPO](https://github.com/Animentors/GoofPPO) 1.0**, a trainer in Rust with physics on the CPU. Both on the same PC
 (RTX 4060, Ryzen 5 5500, Windows 11), 1v1 training in agent steps per second:
@@ -309,6 +309,16 @@ tests/         pytest; set ECLIPSE_MESHES to the mesh folder to include the simu
 ```
 
 ## Changes in version 2
+
+### Version 2.2
+
+- **Fused CUDA training kernels:** single-pass deterministic CUDA kernels for discrete PPO loss + analytical backward (`esim_ppo_loss`), warp-scan action sampling (`esim_sample_logits`), `DefaultObs`, and `DefaultReward`, plus L2-cache micro-batching (`16,384`) and cuBLASLt inference fusion — **+19–23% faster** end-to-end training with bit-identical results.
+- **Dual-stream GPU `play_ahead`:** optionally overlaps the next rollout with the current PPO update on two CUDA streams (`play_ahead=True`, up to **1.45M–1.5M SPS** on an RTX 4060 with `shared_layers=2`).
+- **Muon optimizer & modern architectures:** `optimizer="muon"` (Newton-Schulz orthogonalized momentum for 2D hidden matrices + fused AdamW for 1D/heads), **Residual SwiGLU** (`activation="swiglu", residual=True`), `RMSNorm` / `LayerNorm`, `SiLU` / `GELU`, and permutation-invariant **Entity Attention** (`attention_dim`) over the ball, cars, and all 34 boost pads.
+- **Training extras:** adaptive `target_entropy`, roof-safe `mask_actions`, **PFSP** league sampling (`OpponentPool(..., pfsp=...)`), **EMA** (`ema_decay`), cosine LR & linear entropy schedules, **`ExtObs`**, asymmetric teams (`n_blue`), and fixed action **`latency`** training.
+- **Full RLBot v5 export:** all new architectures (including Residual SwiGLU, Entity Attention, Action Masking, `ExtObs`, and EMA weights) export to standalone pure-NumPy RLBot v5 bots.
+
+### Version 2.0 – 2.1
 
 - Training on several GPUs and clusters.
 - Start situations: aerials, wall plays, saves, dribbles, random ones or your own.

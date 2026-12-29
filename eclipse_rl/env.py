@@ -9,7 +9,7 @@ import math
 
 import torch
 
-from .sim import PAD_POSITIONS, Sim, State
+from .sim import PAD_POSITIONS, Sim, State, StateExt, fused_default_obs, fused_default_reward, has_fused_env
 from .starts import Starts
 
 BACK_WALL_Y = 5120.0
@@ -77,6 +77,7 @@ class DefaultObs:
         self.max_team = max_team_size
         self.device = torch.device(device)
         self.mirror = _pad_mirror_index().to(self.device)
+        self._mirror_i32 = self.mirror.to(torch.int32).contiguous()
         self._flip_car = torch.tensor(
             [-self.POS, -self.POS, self.POS,
              -1.0, -1.0, 1.0,
@@ -103,52 +104,63 @@ class DefaultObs:
             [-self.POS, -self.POS, self.POS, -self.VEL, -self.VEL, self.VEL, -self.ANG, -self.ANG, self.ANG],
             device=self.device, dtype=torch.float32,
         )
-        self._order_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._order_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
     def size(self, n_actions_dims: int = 8) -> int:
         return 9 + n_actions_dims + 34 + self.CAR * (2 * self.max_team)
 
-    def unused_inputs(self, n_cars: int) -> list[int]:
-        """Inputs that are always zero with n_cars cars in a match."""
-        empty = (self._get_order(n_cars)[0] == 2 * n_cars).all(0).nonzero().flatten().tolist()
+    def unused_inputs(self, n_cars: int, n_blue: int | None = None) -> list[int]:
+        """Inputs that are always zero with n_cars cars (and optional n_blue blue cars) in a match."""
+        empty = (self._get_order(n_cars, n_blue)[0] == 2 * n_cars).all(0).nonzero().flatten().tolist()
         first = self.size() - self.CAR * 2 * self.max_team
         return [first + self.CAR * slot + i for slot in empty for i in range(self.CAR)]
 
-    def _get_order(self, C: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _get_order(self, C: int, n_blue: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Precompute [C, 2 * max_team] gather index into [2*C + 1] (0..C-1 blue view, C..2C-1 orange view, 2C zero)."""
-        if C not in self._order_cache:
-            half = C // 2
+        nb = C // 2 if n_blue is None else int(n_blue)
+        key = (C, nb)
+        if key not in self._order_cache:
+            if nb > self.max_team or (C - nb) > self.max_team:
+                raise ValueError(f"team sizes ({nb}v{C - nb}) exceed max_team_size={self.max_team}")
             zero_slot = 2 * C
             rows = []
-            orange_flags = []
+            team_idx = []
             for a in range(C):
-                is_orange = a >= half
-                orange_flags.append(is_orange)
+                is_orange = a >= nb
+                team_idx.append(1 if is_orange else 0)
                 base = C if is_orange else 0
-                mates = [base + c for c in range(C) if c != a and (c >= half) == is_orange]
-                opps = [base + c for c in range(C) if (c >= half) != is_orange]
+                mates = [base + c for c in range(C) if c != a and (c >= nb) == is_orange]
+                opps = [base + c for c in range(C) if (c >= nb) != is_orange]
                 row = [base + a] + mates + [zero_slot] * (self.max_team - 1 - len(mates))
                 row += opps + [zero_slot] * (self.max_team - len(opps))
                 rows.append(row)
             idx = torch.tensor(rows, dtype=torch.long, device=self.device)  # [C, 2*max_team]
-            is_or = torch.tensor(orange_flags, dtype=torch.bool, device=self.device)  # [C]
-            self._order_cache[C] = (idx, is_or)
-        return self._order_cache[C]
+            t_idx = torch.tensor(team_idx, dtype=torch.long, device=self.device)  # [C]: 0=blue, 1=orange
+            self._order_cache[key] = (idx, t_idx, idx.to(torch.int32).contiguous())
+        return self._order_cache[key]
 
-    def __call__(self, s: State, prev_action: torch.Tensor) -> torch.Tensor:
+    def __call__(self, s: State, prev_action: torch.Tensor, n_blue: int | None = None) -> torch.Tensor:
         """Returns [N * C, obs] (agent a = sim * C + car) in fully vectorized GPU ops."""
         N, C = s.boost.shape
-        gather_idx, is_orange = self._get_order(C)  # [C, S], [C]
+        nb = getattr(self, "_n_blue", None) if n_blue is None else n_blue
+        gather_idx, team_idx, gather_i32 = self._get_order(C, nb)  # [C, S], [C], [C, S]
 
-        # Ball [N, 9] -> blue & orange views -> [N, C, 9]
+        if type(self) is DefaultObs and prev_action.is_cuda and has_fused_env():
+            raw = getattr(s, "_raw", None)
+            if (raw is not None and raw.is_cuda and raw.is_contiguous() and raw.dtype == torch.float32
+                    and raw.shape == (N, 9 + C * 22 + 34)):
+                out = torch.empty(N * C, self.size(), dtype=torch.float32, device=raw.device)
+                nb_int = C // 2 if nb is None else int(nb)
+                fused_default_obs(raw, prev_action.contiguous(), self._mirror_i32, gather_i32,
+                                  N, C, nb_int, self.max_team, out)
+                return out
+
+        # Ball [N, 9] -> [N, 2, 9] -> index_select(1, team_idx) -> [N, C, 9]
         raw_ball = torch.cat((s.ball_pos, s.ball_vel, s.ball_ang), dim=-1)  # [N, 9]
-        ball_b = raw_ball * self._ball_norm
-        ball_o = raw_ball * self._ball_flip
-        ball = torch.where(is_orange[None, :, None], ball_o[:, None, :], ball_b[:, None, :])  # [N, C, 9]
+        ball = torch.stack((raw_ball * self._ball_norm, raw_ball * self._ball_flip), dim=1).index_select(1, team_idx)
 
-        # Pads [N, 34] -> blue & orange mirrored -> [N, C, 34]
-        pads_o = s.pads.index_select(1, self.mirror)
-        pads = torch.where(is_orange[None, :, None], pads_o[:, None, :], s.pads[:, None, :])  # [N, C, 34]
+        # Pads [N, 34] -> [N, 2, 34] -> index_select(1, team_idx) -> [N, C, 34]
+        pads = torch.stack((s.pads, s.pads.index_select(1, self.mirror)), dim=1).index_select(1, team_idx)
 
         # Cars [N, C, 19] -> build [N, 2*C + 1, 19] (blue view, orange view, zero padding slot) once!
         raw_cars = torch.cat((
@@ -156,11 +168,58 @@ class DefaultObs:
             s.boost.unsqueeze(-1), s.on_ground.unsqueeze(-1),
             s.has_flip.unsqueeze(-1), s.is_demoed.unsqueeze(-1),
         ), dim=-1)  # [N, C, 19]
-        cars_b = raw_cars * self._norm_car
-        cars_o = raw_cars * self._flip_car
         zeros = raw_cars.new_zeros((N, 1, self.CAR))
-        pool = torch.cat((cars_b, cars_o, zeros), dim=1)  # [N, 2*C + 1, 19]
+        pool = torch.cat((raw_cars * self._norm_car, raw_cars * self._flip_car, zeros), dim=1)  # [N, 2*C + 1, 19]
         per_agent = pool.index_select(1, gather_idx.reshape(-1)).view(N, C, -1)  # [N, C, 2*max_team*19]
+
+        return torch.cat((ball, prev_action, pads, per_agent), dim=-1).reshape(N * C, -1)
+
+
+class ExtObs(DefaultObs):
+    """Extended observation using StateExt: continuous boost pad cooldowns plus per-car jump/flip/handbrake timers.
+
+    Layout matches DefaultObs for ball(9), prev_action(8), pads(34, continuous 1 - cooldown/10 in [0, 1]), and per-car
+    features (CAR=26): the 19 DefaultObs car features followed by has_jumped, is_jumping, is_flipping,
+    air_time_since_jump / 1.5, jump_time / 0.2, flip_time / 0.65, handbrake_val.
+    """
+
+    CAR = 26
+    uses_ext_state = True
+    recordable = True
+
+    def __init__(self, max_team_size: int = 3, device="cuda"):
+        super().__init__(max_team_size=max_team_size, device=device)
+        ext_norm = torch.tensor([1.0, 1.0, 1.0, 1.0 / 1.5, 1.0 / 0.2, 1.0 / 0.65, 1.0],
+                                device=self.device, dtype=torch.float32)
+        self._norm_car = torch.cat((self._norm_car, ext_norm))
+        self._flip_car = torch.cat((self._flip_car, ext_norm))
+
+    def unused_inputs(self, n_cars: int, n_blue: int | None = None) -> list[int]:
+        return super().unused_inputs(n_cars, n_blue)
+
+    def __call__(self, s: StateExt, prev_action: torch.Tensor, n_blue: int | None = None) -> torch.Tensor:
+        N, C = s.boost.shape
+        nb = getattr(self, "_n_blue", None) if n_blue is None else n_blue
+        gather_idx, team_idx, _ = self._get_order(C, nb)
+
+        raw_ball = torch.cat((s.ball_pos, s.ball_vel, s.ball_ang), dim=-1)
+        ball = torch.stack((raw_ball * self._ball_norm, raw_ball * self._ball_flip), dim=1).index_select(1, team_idx)
+
+        # Continuous pad availability: 1.0 = available, 0.0 = 10s cooldown
+        pads_b = (1.0 - s.pad_cooldowns * 0.1).clamp_(0.0, 1.0)
+        pads = torch.stack((pads_b, pads_b.index_select(1, self.mirror)), dim=1).index_select(1, team_idx)
+
+        raw_cars = torch.cat((
+            s.car_pos, s.car_forward, s.car_up, s.car_vel, s.car_ang,
+            s.boost.unsqueeze(-1), s.on_ground.unsqueeze(-1),
+            s.has_flip.unsqueeze(-1), s.is_demoed.unsqueeze(-1),
+            s.has_jumped.unsqueeze(-1), s.is_jumping.unsqueeze(-1), s.is_flipping.unsqueeze(-1),
+            s.air_time_since_jump.unsqueeze(-1), s.jump_time.unsqueeze(-1),
+            s.flip_time.unsqueeze(-1), s.handbrake_val.unsqueeze(-1),
+        ), dim=-1)  # [N, C, 26]
+        zeros = raw_cars.new_zeros((N, 1, self.CAR))
+        pool = torch.cat((raw_cars * self._norm_car, raw_cars * self._flip_car, zeros), dim=1)
+        per_agent = pool.index_select(1, gather_idx.reshape(-1)).view(N, C, -1)
 
         return torch.cat((ball, prev_action, pads, per_agent), dim=-1).reshape(N * C, -1)
 
@@ -172,13 +231,13 @@ class DefaultReward:
     def __init__(self, w_goal=10.0, w_touch=1.0, w_vel_to_ball=0.2, w_ball_to_goal=0.5, w_face_ball=0.0):
         self.w_goal, self.w_touch = w_goal, w_touch
         self.w_vel_to_ball, self.w_ball_to_goal, self.w_face_ball = w_vel_to_ball, w_ball_to_goal, w_face_ball
-        self._sign_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
+        self._sign_cache: dict[tuple[int, int, torch.device], torch.Tensor] = {}
 
-    def _sign(self, C: int, device: torch.device) -> torch.Tensor:
-        key = (C, device)
+    def _sign(self, C: int, device: torch.device, n_blue: int | None = None) -> torch.Tensor:
+        nb = C // 2 if n_blue is None else int(n_blue)
+        key = (C, nb, device)
         if key not in self._sign_cache:
-            half = C // 2
-            self._sign_cache[key] = torch.tensor([1.0] * half + [-1.0] * (C - half), device=device, dtype=torch.float32)
+            self._sign_cache[key] = torch.tensor([1.0] * nb + [-1.0] * (C - nb), device=device, dtype=torch.float32)
         return self._sign_cache[key]
 
     def __call__(self, s: State, goal: torch.Tensor) -> torch.Tensor:
@@ -188,7 +247,7 @@ class DefaultReward:
     def terms(self, s: State, goal: torch.Tensor) -> dict[str, torch.Tensor]:
         """The weighted parts of the reward, each [N, C]."""
         C = s.boost.shape[1]
-        sign = self._sign(C, s.boost.device)[None, :]  # [1, C]: +1 blue, -1 orange
+        sign = self._sign(C, s.boost.device, getattr(self, "_n_blue", None))[None, :]  # [1, C]: +1 blue, -1 orange
 
         # Goal reward: +w_goal for scoring team, -w_goal for conceded
         goal_diff = (goal == 1).to(torch.float32) - (goal == 2).to(torch.float32)  # [N]: +1 blue, -1 orange
@@ -240,14 +299,29 @@ class Env:
     def __init__(self, mesh_dir: str, n_sims: int, team_size: int = 1, tick_skip: int = 8, seed: int = 0,
                  timeout_seconds: float = 300.0, obs_builder=None, action_parser=None, reward_fn=None,
                  device="cuda", body: int | str = "octane", no_touch_seconds: float = 0.0,
-                 starts: Starts | None = None):
-        self.sim = Sim(mesh_dir, n_sims, 2 * team_size, tick_skip, seed, device, body=body)
+                 starts: Starts | None = None, n_cars: int | None = None, n_blue: int | None = None,
+                 latency: int = 0):
+        total_cars = (2 * team_size) if n_cars is None else int(n_cars)
+        blue_cars = (total_cars // 2) if n_blue is None else int(n_blue)
+        if n_blue is not None or n_cars is not None:
+            self.sim = Sim(mesh_dir, n_sims, total_cars, tick_skip, seed, device, body=body, n_blue=blue_cars)
+        else:
+            self.sim = Sim(mesh_dir, n_sims, total_cars, tick_skip, seed, device, body=body)
         self.device = self.sim.device
-        self.n_sims, self.n_cars = n_sims, 2 * team_size
+        self.n_sims, self.n_cars, self.n_blue = n_sims, total_cars, blue_cars
         self.n_agents = n_sims * self.n_cars
+        self.latency = int(latency)
+        if not 0 <= self.latency <= tick_skip:
+            raise ValueError(f"latency must be in 0..{tick_skip}, got {self.latency}")
         self.actions = action_parser or LookupTableAction(self.device)
-        self.obs_builder = obs_builder or DefaultObs(device=self.device)
+        max_team = max(3, blue_cars, total_cars - blue_cars)
+        self.obs_builder = obs_builder or DefaultObs(max_team_size=max_team, device=self.device)
+        if isinstance(self.obs_builder, DefaultObs):
+            self.obs_builder._n_blue = blue_cars
+        self.uses_ext_state = bool(getattr(self.obs_builder, "uses_ext_state", False))
         self.reward_fn = reward_fn or DefaultReward()
+        if isinstance(self.reward_fn, DefaultReward):
+            self.reward_fn._n_blue = blue_cars
         self.max_ticks = int(timeout_seconds * 120)
         self.no_touch_ticks = int(no_touch_seconds * 120)
         self.prev_action = torch.zeros(n_sims, self.n_cars, 8, device=self.device)
@@ -255,6 +329,10 @@ class Env:
         # Per part of the reward: sum and sum of absolute values over all agents, since the learner last set it to zero
         self.term_names: tuple[str, ...] = ()
         self.term_sums = torch.zeros(2, self.MAX_TERMS, dtype=torch.float64, device=self.device)
+        self._rew_block_sums = (
+            torch.empty((self.n_agents + 255) // 256, 2, 5, dtype=torch.float64, device=self.device)
+            if self.device.type == "cuda" else None)
+        self._rew_slot_cache: dict[tuple[int, ...], torch.Tensor] = {}
         self.starts = starts
         self.start_states = starts.build(self.n_cars, self.device) if starts and starts.share > 0 else None
 
@@ -271,6 +349,8 @@ class Env:
         """
         if "unused_inputs" not in vars(type(self.obs_builder)):
             return []
+        if isinstance(self.obs_builder, DefaultObs):
+            return self.obs_builder.unused_inputs(self.n_cars, self.n_blue)
         return self.obs_builder.unused_inputs(self.n_cars)
 
     @property
@@ -291,11 +371,11 @@ class Env:
         object may change; a new recording is made then.
         """
         parts = (self.obs_builder, self.actions, self.reward_fn)
-        if not all(type(p) in (DefaultObs, LookupTableAction, DefaultReward) or getattr(p, "recordable", False) for p in parts):
+        if not all(type(p) in (DefaultObs, ExtObs, LookupTableAction, DefaultReward) or getattr(p, "recordable", False) for p in parts):
             return None
         numbers = tuple((k, v) for p in parts for k, v in getattr(p, "__dict__", {}).items() if isinstance(v, (bool, int, float)))
         can_truncate = self._can_truncate(self.elapsed + self.sim.tick_skip)       # after the step
-        return numbers, self.max_ticks, self.no_touch_ticks, self.sim.body_id, can_truncate, id(self.start_states)
+        return numbers, self.max_ticks, self.no_touch_ticks, self.sim.body_id, self.latency, self.n_blue, can_truncate, id(self.start_states)
 
     def _place_starts(self, begins: torch.Tensor):
         """Replaces the kickoff by a start situation in a random share of the matches where `begins` is True."""
@@ -304,6 +384,30 @@ class Env:
         self.sim.set_state(self.start_states.index_select(0, pick), mask)
 
     def _reward(self, goal: torch.Tensor) -> torch.Tensor:
+        if type(self.reward_fn) is DefaultReward and self.device.type == "cuda" and has_fused_env():
+            rf = self.reward_fn
+            rew = torch.empty(self.n_sims, self.n_cars, device=self.device)
+            fused_default_reward(self.sim.final_state, goal, self.n_sims, self.n_cars, self.n_blue,
+                                 rf.w_goal, rf.w_touch, rf.w_vel_to_ball, rf.w_ball_to_goal, rf.w_face_ball,
+                                 rew, self._rew_block_sums)
+            names = ["goal"]
+            slots = [0]
+            if rf.w_touch:
+                names.append("touch"); slots.append(1)
+            if rf.w_vel_to_ball:
+                names.append("vel_to_ball"); slots.append(2)
+            if rf.w_face_ball:
+                names.append("face_ball"); slots.append(3)
+            if rf.w_ball_to_goal:
+                names.append("ball_to_goal"); slots.append(4)
+            self.term_names = tuple(names)
+            key = tuple(slots)
+            slot_idx = self._rew_slot_cache.get(key)
+            if slot_idx is None:
+                slot_idx = torch.tensor(key, dtype=torch.long, device=self.device)
+                self._rew_slot_cache[key] = slot_idx
+            self.term_sums[:, :len(slots)] += self._rew_block_sums.sum(0).index_select(1, slot_idx)
+            return rew
         fn = self.reward_fn.terms if type(self.reward_fn) is DefaultReward else self.reward_fn
         r = fn(self.sim.final_view(), goal)
         if not isinstance(r, dict):
@@ -323,24 +427,47 @@ class Env:
             self._place_starts(torch.ones(self.n_sims, dtype=torch.bool, device=self.device))
         self.prev_action.zero_()
         self.elapsed = 0
-        return self.obs_builder(s, self.prev_action)
+        obs_state = self.sim.export_ext() if self.uses_ext_state else s
+        return self.obs_builder(obs_state, self.prev_action)
 
     def step(self, action_idx: torch.Tensor):
         """action_idx: [n_agents] long. Returns obs [A, obs], reward [A], terminal [A], truncated [A], goal [N]."""
         ctl = self.actions(action_idx).view(self.n_sims, self.n_cars, 8)
-        goal, done = self.sim.transition(ctl, self.max_ticks, self.no_touch_ticks)
+        if self.latency > 0:
+            goal, done = self.sim.transition_latency(self.prev_action, ctl, self.latency, self.max_ticks, self.no_touch_ticks)
+        else:
+            goal, done = self.sim.transition(ctl, self.max_ticks, self.no_touch_ticks)
         self.elapsed += self.sim.tick_skip
         reward = self._reward(goal)
         # masked_fill_ instead of boolean indexing, which would make the CPU wait for the GPU.
         self.prev_action.copy_(ctl).masked_fill_((done > 0)[:, None, None], 0.0)
         if self.start_states is not None:
             self._place_starts(done > 0)
-        obs = self.obs_builder(self.sim.view(), self.prev_action)
+        obs_state = self.sim.export_ext() if self.uses_ext_state else self.sim.view()
+        obs = self.obs_builder(obs_state, self.prev_action)
         term_a = (done == 1)[:, None].expand(self.n_sims, self.n_cars).reshape(-1)
         trunc_a = (done == 2)[:, None].expand(self.n_sims, self.n_cars).reshape(-1)
         return obs, reward.reshape(-1), term_a, trunc_a, goal
 
     def final_obs(self, sims: torch.Tensor) -> torch.Tensor:
         """Observations [K * n_cars, obs] of the matches `sims` [K] at the end of the last step, before any reset."""
+        if self.uses_ext_state:
+            s_std = State.from_tensor(self.sim.final_state.index_select(0, sims), self.n_cars)
+            k = len(sims)
+            c = self.n_cars
+            z_car = torch.zeros(k, c, device=self.device)
+            s = StateExt(
+                ball_pos=s_std.ball_pos, ball_vel=s_std.ball_vel, ball_ang=s_std.ball_ang,
+                car_pos=s_std.car_pos, car_vel=s_std.car_vel, car_ang=s_std.car_ang,
+                car_forward=s_std.car_forward, car_up=s_std.car_up,
+                boost=s_std.boost, on_ground=s_std.on_ground, has_flip=s_std.has_flip, is_demoed=s_std.is_demoed,
+                team=s_std.team, touched=s_std.touched, supersonic=s_std.supersonic, pads=s_std.pads,
+                has_jumped=z_car, has_double_jumped=z_car, has_flipped=z_car, is_flipping=z_car, is_jumping=z_car,
+                air_time_since_jump=z_car, jump_time=z_car, flip_time=z_car, handbrake_val=z_car,
+                supersonic_time=z_car, boosting_time=z_car, demo_respawn_timer=z_car,
+                world_contact=z_car, world_contact_normal=torch.zeros(k, c, 3, device=self.device),
+                wheel_contacts_mask=z_car, flip_rel_torque=torch.zeros(k, c, 2, device=self.device),
+                last_jump=z_car, pad_cooldowns=(1.0 - s_std.pads) * 10.0)
+            return self.obs_builder(s, self.sim.controls.index_select(0, sims))
         s = State.from_tensor(self.sim.final_state.index_select(0, sims), self.n_cars)
         return self.obs_builder(s, self.sim.controls.index_select(0, sims))
