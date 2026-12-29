@@ -440,5 +440,9 @@ retain `NOTICE`, and **prominently credit EclipseRL (`NotFabii`) in its primary 
 components were derived from EclipseRL — see [NOTICE](NOTICE) and [CITATION.cff](CITATION.cff). Releases up to v2.2.1
 remain under their original Apache-2.0 license.
 
-Parts of `sim/core` reproduce RocketSim and RocketGPU behaviour (MIT) and contain altered ports of Bullet routines
-(zlib); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Not affiliated with Psyonix or Epic Games.
+Parts of `sim/core` reproduce [RocketSim](https://github.com/ZealanL/RocketSim) and
+[RocketGPU](https://github.com/thecosmicskye/RocketGPU) behaviour (MIT) and contain altered ports of
+[Bullet](https://github.com/bulletphysics/bullet3) routines (zlib); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Thanks also to [RLGym](https://github.com/lucas-emery/rocket-league-gym) and
+[GoofPPO](https://github.com/Animentors/GoofPPO) (which inspired several v2.2 learner options such as `play_ahead`).
+Not affiliated with Psyonix or Epic Games.
