@@ -52,14 +52,30 @@ constexpr float CARBALL_RESTITUTION = 0.0f;   // RLConst::CARBALL_COLLISION_REST
 constexpr float CARCAR_FRICTION = 0.09f;      // RLConst::CARCAR_COLLISION_FRICTION
 constexpr float CARCAR_RESTITUTION = 0.1f;    // RLConst::CARCAR_COLLISION_RESTITUTION
 
+struct CCManifold { int n; CPoint p[MANIFOLD_POINTS]; };
+
+template <int NC>
+struct PSolverBufT {
+    static constexpr int MAX_ROWS = (NC <= 2) ? 32 : ((NC <= 4) ? 56 : 84);
+    static constexpr int MAX_PAIRS = NC > 1 ? (NC * (NC - 1)) / 2 : 1;
+    PRow row[MAX_ROWS];
+    FRow fr[MAX_ROWS];
+    CCManifold ccm[MAX_PAIRS];
+};
+
 template <int NC>
 struct PSolverT {
     static constexpr int MAX_BODIES = 1 + NC;
     static constexpr int MAX_ROWS = (NC <= 2) ? 32 : ((NC <= 4) ? 56 : 84);
     PBody body[MAX_BODIES];
-    PRow row[MAX_ROWS];
-    FRow fr[MAX_ROWS];
+    PRow* row;
+    FRow* fr;
+    int rowStride;
     int nRows;
+    ESIM_HD PRow& rowAt(int i) { return row[(size_t)i * (size_t)rowStride]; }
+    ESIM_HD const PRow& rowAt(int i) const { return row[(size_t)i * (size_t)rowStride]; }
+    ESIM_HD FRow& frAt(int i) { return fr[(size_t)i * (size_t)rowStride]; }
+    ESIM_HD const FRow& frAt(int i) const { return fr[(size_t)i * (size_t)rowStride]; }
 };
 
 ESIM_HD float restitutionCurve(float relVel, float rest)
@@ -73,7 +89,7 @@ ESIM_HD void pAddContact(PSolverT<NC>& S, int a, int b, V3 n, V3 rel1, V3 rel2, 
 {
     if (S.nRows >= PSolverT<NC>::MAX_ROWS) return;
     const float invDt = 1.f / TICK_DT;
-    PRow& r = S.row[S.nRows];
+    PRow& r = S.rowAt(S.nRows);
     const PBody& A = S.body[a];
     r.a = (int8_t)a; r.b = (int8_t)b; r.special = special ? 1 : 0;
     const V3 ta0 = cross(rel1, n);
@@ -117,7 +133,7 @@ ESIM_HD void pAddContact(PSolverT<NC>& S, int a, int b, V3 n, V3 rel1, V3 rel2, 
     }
     r.friction = friction;
     // Friction
-    FRow& f = S.fr[S.nRows];
+    FRow& f = S.frAt(S.nRows);
     {
         V3 velA = (A.v + A.extF) + cross(A.w + A.extT, rel1);
         V3 velB = zero3();
@@ -220,19 +236,19 @@ ESIM_HD void pSolve(PSolverT<NC>& S)
     const int n = S.nRows;
     if (n == 0) return;
     bool anyPen = false;
-    for (int i = 0; i < n; i++) if (S.row[i].rhsPen != 0.f) { anyPen = true; break; }
+    for (int i = 0; i < n; i++) if (S.rowAt(i).rhsPen != 0.f) { anyPen = true; break; }
     if (anyPen) {
         for (int it = 0; it < SOLVER_ITERATIONS; it++)
             for (int i = 0; i < n; i++)
-                if (S.row[i].rhsPen != 0.f) pSolveContact(S, S.row[i], true);
+                if (S.rowAt(i).rhsPen != 0.f) pSolveContact(S, S.rowAt(i), true);
     }
     for (int it = 0; it < SOLVER_ITERATIONS; it++) {
         for (int i = 0; i < n; i++)
-            if (!S.row[i].special) pSolveContact(S, S.row[i], false);
+            if (!S.rowAt(i).special) pSolveContact(S, S.rowAt(i), false);
         for (int i = 0; i < n; i++) {
-            const float tot = S.row[i].applied;
+            const float tot = S.rowAt(i).applied;
             if (tot > 0.f) {
-                FRow& f = S.fr[i];
+                FRow& f = S.frAt(i);
                 const float lim = f.friction * tot;
                 pSolveFriction(S, f, -lim, lim);
             }
@@ -304,7 +320,7 @@ ESIM_HD bool sphereBox(const CarConst& K, V3 boxOrig, const M3& rot, const M3& r
 }
 
 // RocketSim Ball::_OnHit: extra impulse (Psyonix) into the ball's velocity cache
-ESIM_HD void ballOnHit(BallState& b, CarState& c, int tick)
+ESIM_HD void ballOnHit(BallState& b, CarState& c, int tick, float extraScale = 1.f)
 {
     c.ballTouchTick = tick;
     if (!(tick > c.extraImpulseTick + 1 || c.extraImpulseTick > tick)) return;
@@ -326,8 +342,14 @@ ESIM_HD void ballOnHit(BallState& b, CarState& c, int tick)
         hitDir = vnorm(hitDir - adj);
         const float xs[5] = {0.f, 500.f, 1400.f, 2300.f, 4600.f}, ys[5] = {0.65f, 0.65f, 0.60f, 0.55f, 0.30f};
         const float f = curveOut(xs, ys, 5, relSpeed);   // real RL BALL_CAR_EXTRA_IMPULSE_FACTOR_CURVE
-        const V3 added = (hitDir * relSpeed) * f * 1.f;
+        const V3 added = (hitDir * relSpeed) * f * extraScale;
         b.velCache = b.velCache + added * UU_TO_BT;
+    }
+    if (extraScale > 1.01f) {
+        // Rumble Power Hitter: extra forward kick even on low-relative-speed touches
+        V3 dir = safeNormalized(relPos);
+        dir.z = fmaxf(dir.z, 0.15f);
+        b.velCache = b.velCache + safeNormalized(dir) * (650.f * UU_TO_BT);
     }
 }
 
@@ -336,7 +358,8 @@ ESIM_HD void ballOnHit(BallState& b, CarState& c, int tick)
 // both directions are judged before anything happens: two supersonic cars demolish each other (measured in the game), and
 // the order of the cars does not matter.
 // RocketSim defaults: DemoMode NORMAL (demo only when supersonic), no team demos, bumpForceScale 1, cooldown 0.25 s.
-ESIM_HD void carCarCallback(CarState* cars, int a, int b, const CarConst& K, V3 nFromBtoA, V3 relA, V3 relB)
+ESIM_HD void carCarCallback(CarState* cars, int a, int b, const CarConst& K, V3 nFromBtoA, V3 relA, V3 relB,
+                            int demoMode = DEMO_NORMAL, uint8_t powerHitterMask = 0)
 {
     auto vdot = [](V3 p, V3 q) { return ((p.x * q.x + p.y * q.y) + p.z * q.z) + 0.f; };
     auto vnorm = [&](V3 v) { const float l2 = vdot(v, v); const float l = l2 > 0.f ? sqrtf(l2) : 0.f;
@@ -345,8 +368,9 @@ ESIM_HD void carCarCallback(CarState* cars, int a, int b, const CarConst& K, V3 
     constexpr float COS45 = 0.70710678f;
     bool hits[2] = {false, false}, demolishes[2] = {false, false};
     for (int i = 0; i < 2; i++) {
+        const int c1 = i ? b : a;
         const int c2 = i ? a : b;
-        const CarState& s1 = cars[i ? b : a];
+        const CarState& s1 = cars[c1];
         const CarState& s2 = cars[c2];
         if (s1.bumpOther == c2 && s1.bumpCooldown > 0.f) continue;
         const V3 p1 = s1.pos * BT_TO_UU, p2 = s2.pos * BT_TO_UU, v1 = s1.vel0 * BT_TO_UU, v2 = s2.vel0 * BT_TO_UU;
@@ -374,7 +398,23 @@ ESIM_HD void carCarCallback(CarState* cars, int a, int b, const CarConst& K, V3 
         const float zPen = (up > 0.f || nonBellyBumper) ? (0.2f * fabsf(up)) : (-up);
         if (!(vdot(fwd1, dp) - zPen > 40.f)) continue;
         hits[i] = true;
-        demolishes[i] = s1.isSupersonic != 0 && (vdot(fwd1, v1) >= SUPERSONIC_MAINTAIN_MIN_SPEED) && s1.team != s2.team;
+        const bool pwr = ((powerHitterMask >> c1) & 1u) != 0u;
+        if (demoMode == DEMO_DISABLED && !pwr) demolishes[i] = false;
+        else if (demoMode == DEMO_ON_CONTACT || pwr) demolishes[i] = (s1.team != s2.team);
+        else demolishes[i] = s1.isSupersonic != 0 && (vdot(fwd1, v1) >= SUPERSONIC_MAINTAIN_MIN_SPEED) && s1.team != s2.team;
+    }
+    // On-contact demo mutator or Rumble Power Hitter: guarantee demo on opposing car contact even on grazing angles
+    if ((demoMode == DEMO_ON_CONTACT || powerHitterMask != 0u) && cars[a].team != cars[b].team) {
+        if (demoMode == DEMO_ON_CONTACT) {
+            if (!demolishes[0] && !demolishes[1]) {
+                const float sa = vdot(cars[a].vel0, cars[a].vel0);
+                const float sb = vdot(cars[b].vel0, cars[b].vel0);
+                if (sa >= sb) { hits[0] = true; demolishes[0] = true; }
+                if (sb >= sa) { hits[1] = true; demolishes[1] = true; }
+            }
+        }
+        if (((powerHitterMask >> a) & 1u) && !demolishes[0]) { hits[0] = true; demolishes[0] = true; }
+        if (((powerHitterMask >> b) & 1u) && !demolishes[1]) { hits[1] = true; demolishes[1] = true; }
     }
     for (int i = 0; i < 2; i++) {
         if (!hits[i]) continue;
@@ -475,42 +515,62 @@ struct LocalHits {
     }
 };
 
-// Full multi-body Bullet contact step (noinline so the hot tick loop never reserves PSolver/CManifold/CCm stack!).
+// Full multi-body Bullet contact step (uses caller-supplied global or stack solver row/manifold buffers).
 template <int NC, class Hits>
-ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarState* cars, int nCars, const CarConst& K, int tick, Hits& hits)
+ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarState* cars, int nCars, const CarConst& K,
+                                       int tick, Hits& hits, PRow* rowBuf, FRow* frBuf, int rowStride,
+                                       CCManifold* ccmBuf, int ccmStride,
+                                       const SimCfg& cfg = simCfgDefaultSoccar(), bool skipBallFloor = false,
+                                       uint8_t powerHitterMask = 0, bool ballFrozen = false)
 {
     constexpr int MAX_PAIRS = NC > 1 ? (NC * (NC - 1)) / 2 : 1;
     auto pairIdx = [](int lo, int hi) { return (hi * (hi - 1)) / 2 + lo; };
+    auto ccmAt = [&](int p) -> CCManifold& { return ccmBuf[(size_t)p * (size_t)ccmStride]; };
     const float dt = TICK_DT;
+    const float ballR = cfg.ballR_BT();
+    const float ballInvI = cfg.ballInvI();
+    const float ballThr = cfg.ballContactThr();
+    const float ballRest = cfg.ballRestitutionVal();
+    const float ballFric = cfg.ballFrictionVal();
+    const float gravZ = cfg.isDefaultSoccar ? GRAVITY_Z : cfg.gravity;
+    const bool isSnow = cfg.mode == MODE_SNOWDAY;
     PSolverT<NC> S;
+    S.row = rowBuf;
+    S.fr = frBuf;
+    S.rowStride = rowStride;
     S.nRows = 0;
     bool dz[NC];
     for (int c = 0; c < nCars; c++) { dz[c] = cars[c].isDemoed != 0 || cars[c].justRespawned != 0; cars[c].justRespawned = 0; }
-    // --- Ball: sleep state (sleeps when at rest on floor or any arena surface, never in open mid-air)
-    bool ballSleepAtStart = false;
-    if (isZero(ball.vel) && isZero(ball.ang)) {
-        if (ball.pos.z <= (BALL_REST_Z + 1.f) * UU_TO_BT) ballSleepAtStart = true;
-        else if (!inBallSafe(A, ball.pos)) {
-            Manifold tmpMan[BALL_MANIFOLDS];
-            ballSleepAtStart = ballArenaContacts(A, tmpMan, ball.pos, identity3(), BALL_R_BT, BALL_CONTACT_THR);
+    // --- Ball: sleep state (sleeps when at rest on floor or any arena surface, or when frozen by Rumble Freezer)
+    bool ballSleepAtStart = ballFrozen;
+    if (!ballSleepAtStart && !skipBallFloor && isZero(ball.vel) && isZero(ball.ang)) {
+        if (ball.pos.z <= (cfg.ballRestZ_UU() + 1.f) * UU_TO_BT) ballSleepAtStart = true;
+        else {
+            const float extraR = fmaxf(0.f, ballR - BALL_R_BT);
+            const bool inSafe = (extraR == 0.f) ? inBallSafe(A, ball.pos) : inBallSafeR(A, ball.pos, extraR);
+            if (!inSafe) {
+                Manifold tmpMan[BALL_MANIFOLDS];
+                ballSleepAtStart = ballArenaContacts(A, tmpMan, ball.pos, identity3(), ballR, ballThr, isSnow, skipBallFloor);
+            }
         }
     }
     bool ballActive = !ballSleepAtStart;
     if (!ballSleepAtStart) ball.vel *= powf(1.f - BALL_DRAG, dt);
     PBody& Bb = S.body[0];
     Bb.v = ball.vel; Bb.w = ball.ang; Bb.pos = ball.pos;
-    Bb.extF = ballSleepAtStart ? zero3() : v3(0.f, 0.f, GRAVITY_Z * UU_TO_BT * dt);
+    Bb.extF = ballSleepAtStart ? zero3() : v3(0.f, 0.f, gravZ * UU_TO_BT * dt);
     Bb.extT = zero3();
     Bb.invMass = BALL_INV_MASS;
-    Bb.Iw = {v3(BALL_INV_I, 0, 0), v3(0, BALL_INV_I, 0), v3(0, 0, BALL_INV_I)};
+    Bb.Iw = {v3(ballInvI, 0, 0), v3(0, ballInvI, 0), v3(0, 0, ballInvI)};
     Bb.dLin = Bb.dAng = Bb.push = Bb.turn = zero3();
     // --- Cars: bodies
+    const V3 carGravF = cfg.isDefaultSoccar ? K.gravityForce : (v3(0.f, 0.f, gravZ * UU_TO_BT) * K.mass);
     for (int c = 0; c < nCars; c++) {
         CarState& k = cars[c];
         PBody& B = S.body[1 + c];
         B.dLin = B.dAng = B.push = B.turn = zero3();
         if (dz[c]) continue;
-        k.totalForce += K.gravityForce;
+        k.totalForce += carGravF;
         B.Iw = invInertiaWorld(K, k.rot);
         B.invMass = K.invMass;
         B.v = k.vel; B.w = k.ang; B.pos = k.pos;
@@ -521,7 +581,7 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
     // ===== Collision detection =====
     const int nObj = 1 + nCars;
     V3 oMin[1 + NC], oMax[1 + NC];
-    const float bE = BALL_R_BT + 0.08f;
+    const float bE = ballR + 0.08f;
     const V3 bEv = v3(bE, bE, bE), tv = v3(0.02f, 0.02f, 0.02f);
     {
         oMin[0] = ball.pos - bEv - tv; oMax[0] = ball.pos + bEv + tv;
@@ -592,16 +652,15 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
     int tag[1 + NC];
     for (int o = 0; o < nObj; o++) tag[o] = ufFind(o);
     Manifold bman[BALL_MANIFOLDS];
-    if (!ballSleepAtStart) ballArenaContacts(A, bman, ball.pos, identity3(), BALL_R_BT, BALL_CONTACT_THR);
+    if (!ballSleepAtStart) ballArenaContacts(A, bman, ball.pos, identity3(), ballR, ballThr, isSnow, skipBallFloor);
     else for (int m = 0; m < BALL_MANIFOLDS; m++) { bman[m].obj = -1; bman[m].n = 0; }
     ESIM_PMARK(19);
     hits.find(A, cars, dz, nCars, K);
     ESIM_PMARK(5);
     struct CB { int n; V3 nrm, pA, pB; float d; } cb[NC];
-    struct CCm { int n; CPoint p[MANIFOLD_POINTS]; } ccm[MAX_PAIRS];
     struct MRec { int8_t kind, a, b; int8_t isl; } recs[64];
     int nr = 0;
-    const float cbThr = fminf(BALL_CONTACT_THR, K.contactThr);
+    const float cbThr = fminf(ballThr, K.contactThr);
     for (int u = 0; u < np; u++) {
         const int P = prs[u].a, Q = prs[u].b;
         if (Q < 0) {
@@ -621,10 +680,15 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
             if (!aabbOverlap(m0, x0, ball.pos - bEv, ball.pos + bEv)) continue;
             if (nr < 64) recs[nr++] = {2, (int8_t)c, 0, (int8_t)tag[Q]};
             V3 pB, n; float d;
-            const float md = K.margin + BALL_R_BT + cbThr;
-            if (!gjkPair(gjkBox(K.halfImpl, K.margin), k.rot, cOrig, gjkSphere(BALL_R_BT), identity3(), ball.pos, md * md, n, pB, d)) continue;
+            const float md = K.margin + ballR + cbThr;
+            if (!gjkPair(gjkBox(K.halfImpl, K.margin), k.rot, cOrig, gjkSphere(ballR), identity3(), ball.pos, md * md, n, pB, d)) continue;
+            if (isSnow) {
+                const float rEff = puckEffRadiusBT(n, ballR);
+                d += (ballR - rEff);
+            }
             if (d > cbThr) continue;
-            ballOnHit(ball, k, tick);
+            const float extraScale = ((powerHitterMask >> c) & 1u) ? 1.6f : 1.f;
+            ballOnHit(ball, k, tick, extraScale);
             const M3 rotT = transpose(k.rot);
             const V3 pA = pB + n * d;
             const V3 locA = mul(rotT, pA - k.pos), locB = pB - ball.pos;
@@ -636,7 +700,7 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
             cb[c].n = 1; cb[c].nrm = n; cb[c].pA = pA2; cb[c].pB = pB2; cb[c].d = d2;
             if (!ballActive) {
                 ballActive = true;
-                ballArenaContacts(A, bman, ball.pos, identity3(), BALL_R_BT, BALL_CONTACT_THR);
+                ballArenaContacts(A, bman, ball.pos, identity3(), ballR, ballThr, isSnow, skipBallFloor);
                 for (int bi = 0; bi < BALL_MANIFOLDS; bi++)
                     if (bman[bi].obj >= 0 && bman[bi].n > 0 && nr < 64)
                         recs[nr++] = {0, 0, (int8_t)bman[bi].obj, (int8_t)tag[0]};
@@ -644,7 +708,7 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
             continue;
         }
         const int ca = P - 1, cbI = Q - 1;
-        CCm& mm = ccm[pairIdx(ca, cbI)];
+        CCManifold& mm = ccmAt(pairIdx(ca, cbI));
         mm.n = 0;
         if (dz[ca] || dz[cbI]) continue;
         if (nr < 64) recs[nr++] = {3, (int8_t)ca, (int8_t)cbI, (int8_t)tag[Q]};
@@ -737,7 +801,7 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
                 for (int i = 0; i < bman[bi].n; i++) {
                     const MPoint& q = bman[bi].p[i];
                     const V3 rel1 = q.locA;
-                    pAddContact(S, 0, -1, q.n, rel1, zero3(), q.dist, BALL_FRICTION, BALL_RESTITUTION, true);
+                    pAddContact(S, 0, -1, q.n, rel1, zero3(), q.dist, ballFric, ballRest, true);
                     nSpecial++;
                     nSum += q.n;
                     dSum += len(rel1);
@@ -755,7 +819,7 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
             if (cb[c].n) pAddContact(S, 1 + c, 0, cb[c].nrm, cb[c].pA - cars[c].pos, cb[c].pB - ball.pos, cb[c].d, CARBALL_FRICTION, CARBALL_RESTITUTION, false);
         } else {
             const int ca = m.a, cbI = m.b;
-            const CCm& mm = ccm[pairIdx(ca, cbI)];
+            const CCManifold& mm = ccmAt(pairIdx(ca, cbI));
             const int rStart = S.nRows;
             for (int q = 0; q < mm.n; q++)
                 pAddContact(S, 1 + cbI, 1 + ca, mm.p[q].n, mm.p[q].pA - cars[cbI].pos, mm.p[q].pB - cars[ca].pos, mm.p[q].dist,
@@ -768,7 +832,7 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
         const float cnt = (float)nSpecial;
         const float dist = dSum / cnt;
         const V3 n = safeNormalized(nSum);
-        pAddContact(S, 0, -1, n, n * -dist, zero3(), dist, BALL_FRICTION, BALL_RESTITUTION, false);
+        pAddContact(S, 0, -1, n, n * -dist, zero3(), dist, ballFric, ballRest, false);
     }
     ESIM_PMARK(8);
     pSolve(S);
@@ -777,13 +841,14 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
         const CCPairRef& ref = ccPairs[i];
         bool anyImp = false;
         for (int r = ref.rowStart; r < ref.rowStart + ref.rowCount; r++)
-            if (S.row[r].applied > 0.f) { anyImp = true; break; }
+            if (S.rowAt(r).applied > 0.f) { anyImp = true; break; }
         if (!anyImp) continue;
-        const CCm& mm = ccm[pairIdx(ref.ca, ref.cbI)];
+        const CCManifold& mm = ccmAt(pairIdx(ref.ca, ref.cbI));
         V3 nAvg = zero3(), pAAvg = zero3(), pBAvg = zero3();
         for (int q = 0; q < mm.n; q++) { nAvg += mm.p[q].n; pAAvg += mm.p[q].pA; pBAvg += mm.p[q].pB; }
         const float invN = 1.f / (float)mm.n;
-        carCarCallback(cars, ref.cbI, ref.ca, K, safeNormalized(nAvg), pAAvg * invN - cars[ref.cbI].pos, pBAvg * invN - cars[ref.ca].pos);
+        carCarCallback(cars, ref.cbI, ref.ca, K, safeNormalized(nAvg), pAAvg * invN - cars[ref.cbI].pos,
+                       pBAvg * invN - cars[ref.ca].pos, cfg.demoMode, powerHitterMask);
     }
     ESIM_PMARK(9);
     if (ballActive) {
@@ -812,10 +877,12 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
 // Fast-path wrapper: checks in registers whether ANY car can touch the arena, ball, or another car.
 // In ~80% of ticks (cars driving on wheels / flying, ball free or bouncing alone), skips PSolver/CManifold/CCm completely!
 template <int NC>
-ESIM_HD void physicsStepT(const ArenaView& A, BallState& ball, CarState* cars, int nCars, const CarConst& K, int tick, ContactMemory& mem)
+ESIM_HD void physicsStepT(const ArenaView& A, BallState& ball, CarState* cars, int nCars, const CarConst& K, int tick, ContactMemory& mem,
+                          const SimCfg& cfg = simCfgDefaultSoccar())
 {
     bool needFull = false;
-    const float cbR = K.boundingR + BALL_R_BT + 0.12f;
+    const float ballR = cfg.ballR_BT();
+    const float cbR = K.boundingR + ballR + 0.12f;
     const float cbR2 = cbR * cbR;
     const float ccR = 2.f * K.boundingR + 0.12f;
     const float ccR2 = ccR * ccR;
@@ -841,14 +908,15 @@ ESIM_HD void physicsStepT(const ArenaView& A, BallState& ball, CarState* cars, i
     }
     if (needFull) {
         LocalHits<NC> hits{mem, tick, {}, {}};
-        physicsStepFullT<NC>(A, ball, cars, nCars, K, tick, hits);
+        PSolverBufT<NC> buf;
+        physicsStepFullT<NC>(A, ball, cars, nCars, K, tick, hits, buf.row, buf.fr, 1, buf.ccm, 1, cfg);
         return;
     }
     // Zero-stack fast path: ball evolves alone, every active car integrates freely in registers!
-    ballTickAlone(A, ball);
+    ballTickAlone(A, ball, cfg);
     for (int c = 0; c < nCars; c++) {
         if (cars[c].justRespawned) { cars[c].justRespawned = 0; continue; }
-        carIntegrateFree(cars[c], K);
+        carIntegrateFree(cars[c], K, cfg);
     }
 }
 

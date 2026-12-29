@@ -5,6 +5,7 @@
 #pragma once
 #include "car_state.cuh"
 #include "vmath.cuh"
+#include "modes.cuh"
 
 namespace esim {
 
@@ -37,11 +38,22 @@ ESIM_HD void carResetState(CarState& c, V3 posUU, float yaw, float boost)
 }
 
 // Arena::ResetToRandomKickoff (Soccar). order[5] = permutation of the 5 kickoff locations (RocketSim: std::shuffle).
-ESIM_HD void kickoffCars(CarState* cars, int nCars, const int* order)
+ESIM_HD void kickoffCarsMode(CarState* cars, int nCars, const int* order, int mode, float initBoost = 33.3f)
 {
-    const float L[5][3] = {{-2048.f, -2560.f, (float)(0.78539816339744830962 * 1)}, {2048.f, -2560.f, (float)(0.78539816339744830962 * 3)},
-                           {-256.f, -3840.f, (float)(0.78539816339744830962 * 2)}, {256.f, -3840.f, (float)(0.78539816339744830962 * 2)},
-                           {0.f, -4608.f, (float)(0.78539816339744830962 * 2)}};
+    constexpr float PI_4 = 0.78539816339744830962f;
+    const float L_soccar[5][3] = {
+        {-2048.f, -2560.f, PI_4 * 1.f}, {2048.f, -2560.f, PI_4 * 3.f},
+        {-256.f, -3840.f, PI_4 * 2.f}, {256.f, -3840.f, PI_4 * 2.f},
+        {0.f, -4608.f, PI_4 * 2.f}};
+    const float L_hoops[5][3] = {
+        {-1536.f, -2304.f, PI_4 * 1.5f}, {1536.f, -2304.f, PI_4 * 2.5f},
+        {-256.f, -2560.f, PI_4 * 2.f}, {256.f, -2560.f, PI_4 * 2.f},
+        {0.f, -2816.f, PI_4 * 2.f}};
+    const float L_dropshot[5][3] = {
+        {-1867.f, -2380.f, PI_4 * 1.f}, {1867.f, -2380.f, PI_4 * 3.f},
+        {-256.f, -3300.f, PI_4 * 2.f}, {256.f, -3300.f, PI_4 * 2.f},
+        {0.f, -3840.f, PI_4 * 2.f}};
+    const float (*L)[3] = (mode == MODE_HOOPS) ? L_hoops : ((mode == MODE_DROPSHOT) ? L_dropshot : L_soccar);
     for (int team = 0; team < 2; team++) {
         int i = 0;
         for (int c = 0; c < nCars; c++) {
@@ -50,24 +62,37 @@ ESIM_HD void kickoffCars(CarState* cars, int nCars, const int* order)
             V3 pos = v3(p[0], p[1], 17.f);   // CAR_SPAWN_REST_Z
             float yaw = p[2];
             if (team == 1) { pos = v3(pos.x * -1.f, pos.y * -1.f, pos.z * 1.f); yaw = (float)((double)yaw + 3.14159265358979323846); }
-            carResetState(cars[c], pos, yaw, 33.3f);
+            carResetState(cars[c], pos, yaw, initBoost);
             i++;
         }
     }
 }
 
-// Car::Respawn (Soccar respawn locations, real RL Octane spawn_z = 36.02, boost = 33.3)
-ESIM_HD void carRespawn(CarState& c, float spawnZ = 36.02f)
+ESIM_HD void kickoffCars(CarState* cars, int nCars, const int* order)
 {
-    const float L[4][2] = {{-2304.f, -4608.f}, {-2688.f, -4608.f}, {2304.f, -4608.f}, {2688.f, -4608.f}};
+    kickoffCarsMode(cars, nCars, order, MODE_SOCCAR, 33.3f);
+}
+
+// Car::Respawn (mode-aware respawn locations, real RL Octane spawn_z = 36.02, boost = 33.3)
+ESIM_HD void carRespawnMode(CarState& c, float spawnZ, int mode, float initBoost = 33.3f)
+{
+    const float L_soccar[4][2] = {{-2304.f, -4608.f}, {-2688.f, -4608.f}, {2304.f, -4608.f}, {2688.f, -4608.f}};
+    const float L_hoops[4][2]  = {{-1536.f, -2900.f}, {-1920.f, -2900.f}, {1536.f, -2900.f}, {1920.f, -2900.f}};
+    const float L_drop[4][2]   = {{-1536.f, -3840.f}, {-2048.f, -3584.f}, {1536.f, -3840.f}, {2048.f, -3584.f}};
+    const float (*L)[2] = (mode == MODE_HOOPS) ? L_hoops : ((mode == MODE_DROPSHOT) ? L_drop : L_soccar);
     unsigned s = (unsigned)c.rngState * 1664525u + 1013904223u;
     c.rngState = (int)s;
     const int idx = (int)((s >> 16) % 4u);
     const bool blue = c.team == 0;
     const V3 pos = v3(L[idx][0], L[idx][1] * (blue ? 1.f : -1.f), spawnZ);
     const float yaw = (float)(1.57079632679489661923 + (blue ? 0.0 : 3.14159265358979323846));
-    carResetState(c, pos, yaw, 33.3f);
+    carResetState(c, pos, yaw, initBoost);
     c.justRespawned = 1;
+}
+
+ESIM_HD void carRespawn(CarState& c, float spawnZ = 36.02f)
+{
+    carRespawnMode(c, spawnZ, MODE_SOCCAR, 33.3f);
 }
 
 } // namespace esim

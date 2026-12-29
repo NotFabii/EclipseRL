@@ -1,5 +1,6 @@
 // EclipseRL sim – arena setup (original code, written by Claude). See arena_host.h.
 #include "arena_host.h"
+#include "../core/modes.cuh"
 
 #include <algorithm>
 #include <array>
@@ -58,15 +59,15 @@ bool readCmf(const std::filesystem::path& p, RawMesh& m)
     return (bool)f;
 }
 
-void buildGrid(GridHost& g, const std::vector<TriData>& tris, float cellUU, float radiusUU)
+void buildGridBounds(GridHost& g, const std::vector<TriData>& tris, float cellUU, float radiusUU,
+                     double minX, double maxX, double minY, double maxY, double minZ, double maxZ)
 {
     const double cell = cellUU * UU_TO_BT, R = radiusUU * UU_TO_BT;
-    // whole arena (uu): x [-4224, 4224], y [-6080, 6080], z [-64, 2112]
     g.cell = (float)cell;
-    g.origin = {(float)(-4224.0 * UU_TO_BT), (float)(-6080.0 * UU_TO_BT), (float)(-64.0 * UU_TO_BT)};
-    g.nx = (int)std::ceil(2 * 4224.0 * UU_TO_BT / cell);
-    g.ny = (int)std::ceil(2 * 6080.0 * UU_TO_BT / cell);
-    g.nz = (int)std::ceil((2112.0 + 64.0) * UU_TO_BT / cell);
+    g.origin = {(float)(minX * UU_TO_BT), (float)(minY * UU_TO_BT), (float)(minZ * UU_TO_BT)};
+    g.nx = (int)std::ceil((maxX - minX) * UU_TO_BT / cell);
+    g.ny = (int)std::ceil((maxY - minY) * UU_TO_BT / cell);
+    g.nz = (int)std::ceil((maxZ - minZ) * UU_TO_BT / cell);
     const size_t nCells = (size_t)g.nx * g.ny * g.nz;
     std::vector<std::vector<uint16_t>> lists(nCells);
     const double halfDiag = cell * std::sqrt(3.0) * 0.5;
@@ -97,6 +98,11 @@ void buildGrid(GridHost& g, const std::vector<TriData>& tris, float cellUU, floa
         g.cellTris.insert(g.cellTris.end(), lists[i].begin(), lists[i].end());
     }
     g.cellStart[nCells] = (uint32_t)g.cellTris.size();
+}
+
+void buildGrid(GridHost& g, const std::vector<TriData>& tris, float cellUU, float radiusUU)
+{
+    buildGridBounds(g, tris, cellUU, radiusUU, -4224.0, 4224.0, -6080.0, 6080.0, -64.0, 2112.0);
 }
 
 // ---- Bullet BVH traversal order ----
@@ -238,21 +244,32 @@ std::vector<int> bvhOrder(const QBvh& b)
 // _UpdateCellsStatic<true>: for each cell in the AABB range (max clamped to maxPos), for meshes only if
 // processAllTriangles(cell) reports a triangle (quantized BVH test), then into all 27 neighbour cells,
 // in object order (meshes in file order, then floor, ceiling, wall -X, wall +X).
-void buildBroadphase(ArenaHost& ah, const std::vector<QBvh>& bvh, const std::vector<V3>& lo, const std::vector<V3>& hi)
+void buildBroadphase(ArenaHost& ah, const std::vector<QBvh>& bvh, const std::vector<V3>& lo, const std::vector<V3>& hi,
+                     int nMeshes = 16, float extentX_UU = ARENA_EXTENT_X, float height_UU = ARENA_HEIGHT, int hasSidePlanes = 1)
 {
+    (void)bvh;
     const float BIG = 1e18f, thr = 0.02f, off = 0.2f;
     std::vector<V3> mn(N_STATICS), mx(N_STATICS);
     for (int m = 0; m < 16; m++) {   // btTriangleMeshShape::getAabb with identity basis
-        const V3 half = (hi[m] - lo[m]) * 0.5f, c = (hi[m] + lo[m]) * 0.5f;
-        const V3 e = v3(((half.x * 1.f + half.y * 0.f) + half.z * 0.f), ((half.x * 0.f + half.y * 1.f) + half.z * 0.f),
-                        ((half.x * 0.f + half.y * 0.f) + half.z * 1.f));
-        mn[m] = c - e; mx[m] = c + e;
+        if (m < nMeshes) {
+            const V3 half = (hi[m] - lo[m]) * 0.5f, c = (hi[m] + lo[m]) * 0.5f;
+            const V3 e = v3(((half.x * 1.f + half.y * 0.f) + half.z * 0.f), ((half.x * 0.f + half.y * 1.f) + half.z * 0.f),
+                            ((half.x * 0.f + half.y * 0.f) + half.z * 1.f));
+            mn[m] = c - e; mx[m] = c + e;
+        } else {
+            mn[m] = v3(BIG, BIG, BIG); mx[m] = v3(-BIG, -BIG, -BIG);
+        }
     }
-    const float H = ARENA_HEIGHT * UU_TO_BT, X = ARENA_EXTENT_X * UU_TO_BT;
+    const float H = height_UU * UU_TO_BT, X = extentX_UU * UU_TO_BT;
     mn[16] = v3(-BIG, -BIG, -BIG); mx[16] = v3(BIG, BIG, 0.f + (0.f + off));       // floor, normal +Z
     mn[17] = v3(-BIG, -BIG, H + (0.f - off)); mx[17] = v3(BIG, BIG, BIG);          // ceiling, normal -Z
-    mn[18] = v3(-BIG, -BIG, -BIG); mx[18] = v3(-X + (0.f + off), BIG, BIG);        // wall -X, normal +X
-    mn[19] = v3(X + (0.f - off), -BIG, -BIG); mx[19] = v3(BIG, BIG, BIG);          // wall +X, normal -X
+    if (hasSidePlanes) {
+        mn[18] = v3(-BIG, -BIG, -BIG); mx[18] = v3(-X + (0.f + off), BIG, BIG);    // wall -X, normal +X
+        mn[19] = v3(X + (0.f - off), -BIG, -BIG); mx[19] = v3(BIG, BIG, BIG);      // wall +X, normal -X
+    } else {
+        mn[18] = v3(BIG, BIG, BIG); mx[18] = v3(-BIG, -BIG, -BIG);
+        mn[19] = v3(BIG, BIG, BIG); mx[19] = v3(-BIG, -BIG, -BIG);
+    }
     ah.staticAabb.resize(2 * N_STATICS);
     for (int s = 0; s < N_STATICS; s++) {
         ah.staticAabb[2 * s] = mn[s] - v3(thr, thr, thr);
@@ -261,6 +278,8 @@ void buildBroadphase(ArenaHost& ah, const std::vector<QBvh>& bvh, const std::vec
     std::vector<std::vector<uint8_t>> cells(BP_CELLS);
     const V3 maxPos = bpMaxPos();
     for (int s = 0; s < N_STATICS; s++) {
+        if (s < 16 && s >= nMeshes) continue;
+        if (!hasSidePlanes && s >= 18) continue;
         const V3 a0 = ah.staticAabb[2 * s];
         V3 a1 = ah.staticAabb[2 * s + 1];
         a1 = v3(std::min(a1.x, maxPos.x), std::min(a1.y, maxPos.y), std::min(a1.z, maxPos.z));
@@ -271,8 +290,6 @@ void buildBroadphase(ArenaHost& ah, const std::vector<QBvh>& bvh, const std::vec
             for (int j = j0; j <= j1; j++)
                 for (int k = k0; k <= k1; k++) {
                     if (s < 16) {
-                        // RocketSim calls (btTriangleMeshShape*)->processAllTriangles; the method is not virtual there,
-                        // so the brute-force path with TestTriangleAgainstAabb2 runs (exact, without BVH quantization).
                         const V3 cmin = bpMinPos() + v3((float)i, (float)j, (float)k) * BP_CELL;
                         const V3 cmax = cmin + v3(BP_CELL, BP_CELL, BP_CELL);
                         bool hit = false;
@@ -306,6 +323,312 @@ void buildBroadphase(ArenaHost& ah, const std::vector<QBvh>& bvh, const std::vec
         for (uint8_t s : cells[c]) ah.bpCellStatics.push_back(s);
     }
     ah.bpCellStart[BP_CELLS] = (uint32_t)ah.bpCellStatics.size();
+}
+
+// Procedural geometry helpers (in UU, converted to BT on insertion)
+void addTriUU(RawMesh& m, V3 aUU, V3 bUU, V3 cUU)
+{
+    const V3 a = aUU * UU_TO_BT, b = bUU * UU_TO_BT, c = cUU * UU_TO_BT;
+    if (len2(cross(b - a, c - a)) < 1e-10f) return;
+    const int i0 = (int)m.v.size();
+    m.v.push_back({a.x, a.y, a.z});
+    m.v.push_back({b.x, b.y, b.z});
+    m.v.push_back({c.x, c.y, c.z});
+    m.t.push_back({i0, i0 + 1, i0 + 2});
+}
+
+void addQuadUU(RawMesh& m, V3 p0, V3 p1, V3 p2, V3 p3)
+{
+    addTriUU(m, p0, p1, p2);
+    addTriUU(m, p0, p2, p3);
+}
+
+// Build a strip of subdivided wall + floor bevel + ceiling bevel along an inward-facing polygon edge P0->P1 (CCW in XY).
+void addWallStripUU(RawMesh& m, V3 p0, V3 p1, float H, float rampR, int segsH)
+{
+    const V3 edge = p1 - p0;
+    const float L = std::sqrt(edge.x * edge.x + edge.y * edge.y);
+    if (L < 1e-3f) return;
+    // Inward normal for CCW polygon edge (dx, dy) is (-dy, dx) / L
+    const V3 inN = v3(-edge.y / L, edge.x / L, 0.f);
+    // Profile points (inward offset, z) from floor to ceiling
+    const float r = rampR;
+    const float s45 = 0.70710678f;
+    const float prof[6][2] = {
+        {r, 0.f},
+        {r * (1.f - s45), r * (1.f - s45)},
+        {0.f, r},
+        {0.f, H - r},
+        {r * (1.f - s45), H - r * (1.f - s45)},
+        {r, H}
+    };
+    for (int s = 0; s < segsH; s++) {
+        const float u0 = (float)s / (float)segsH;
+        const float u1 = (float)(s + 1) / (float)segsH;
+        const V3 q0 = p0 + edge * u0;
+        const V3 q1 = p0 + edge * u1;
+        for (int p = 0; p < 5; p++) {
+            const V3 a0 = v3(q0.x + inN.x * prof[p][0],     q0.y + inN.y * prof[p][0],     prof[p][1]);
+            const V3 a1 = v3(q1.x + inN.x * prof[p][0],     q1.y + inN.y * prof[p][0],     prof[p][1]);
+            const V3 b1 = v3(q1.x + inN.x * prof[p + 1][0], q1.y + inN.y * prof[p + 1][0], prof[p + 1][1]);
+            const V3 b0 = v3(q0.x + inN.x * prof[p + 1][0], q0.y + inN.y * prof[p + 1][0], prof[p + 1][1]);
+            addQuadUU(m, a0, a1, b1, b0);
+        }
+    }
+}
+
+// Generate exact procedural Hoops arena:
+//  - Court bounds [-2966, 2966] x [-3581, 3581] x [0, 1820] with 45 deg corners & floor/ceiling ramps
+//  - Raised 3D hoop rims at (0, +/-3232, 365) with semi-axes rx=720, ry=349 (tube radius 24 uu)
+//  - Sloped outer net skirt below the rim (z=0..350) preventing horizontal ground goals under the rim
+void generateHoopsMeshes(std::vector<RawMesh>& out)
+{
+    out.clear();
+    const float X = HOOPS_EXTENT_X, Y = HOOPS_EXTENT_Y, H = HOOPS_HEIGHT;
+    const float C = 512.f; // corner bevel size (uu)
+    RawMesh walls;
+    const V3 poly[8] = {
+        v3(X - C, -Y, 0), v3(X, -Y + C, 0), v3(X, Y - C, 0), v3(X - C, Y, 0),
+        v3(-X + C, Y, 0), v3(-X, Y - C, 0), v3(-X, -Y + C, 0), v3(-X + C, -Y, 0)
+    };
+    for (int i = 0; i < 8; i++) {
+        const V3 a = poly[i], b = poly[(i + 1) % 8];
+        const float L = std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+        const int segs = std::max(2, (int)std::round(L / 1000.f));
+        addWallStripUU(walls, a, b, H, 160.f, segs);
+    }
+    out.push_back(std::move(walls));
+
+    // Raised 3D hoop rims + sloped net skirts at both ends (sign = -1 Blue, +1 Orange)
+    RawMesh rims, nets;
+    constexpr int N_ARC = 16;
+    constexpr int N_TUBE = 6;
+    constexpr float PI = 3.14159265358979323846f;
+    const float rx = HOOPS_RIM_RX, ry = HOOPS_RIM_RY, rimZ = HOOPS_RIM_Z, tubeR = 24.f;
+    for (int side = 0; side < 2; side++) {
+        const float sgn = side == 0 ? -1.f : 1.f;
+        const float cy = sgn * HOOPS_RIM_Y;
+        // Arc angle theta from 0 (right backboard) through pi/2 (front of rim toward center) to pi (left backboard)
+        auto rimPt = [&](float th) -> V3 {
+            return v3(rx * std::cos(th), cy - sgn * ry * std::sin(th), rimZ);
+        };
+        auto rimOut = [&](float th) -> V3 {
+            V3 d = v3(std::cos(th) / rx, -sgn * std::sin(th) / ry, 0.f);
+            const float l = std::sqrt(d.x * d.x + d.y * d.y);
+            return l > 1e-6f ? d * (1.f / l) : v3(0.f, -sgn, 0.f);
+        };
+        for (int i = 0; i < N_ARC; i++) {
+            const float t0 = PI * (float)i / (float)N_ARC;
+            const float t1 = PI * (float)(i + 1) / (float)N_ARC;
+            const V3 c0 = rimPt(t0), c1 = rimPt(t1);
+            const V3 n0 = rimOut(t0), n1 = rimOut(t1);
+            // Rim tube (6-sided cross-section)
+            for (int j = 0; j < N_TUBE; j++) {
+                const float a0 = 2.f * PI * (float)j / (float)N_TUBE;
+                const float a1 = 2.f * PI * (float)(j + 1) / (float)N_TUBE;
+                const float ca0 = std::cos(a0), sa0 = std::sin(a0);
+                const float ca1 = std::cos(a1), sa1 = std::sin(a1);
+                const V3 p00 = c0 + n0 * (tubeR * ca0) + v3(0, 0, tubeR * sa0);
+                const V3 p01 = c0 + n0 * (tubeR * ca1) + v3(0, 0, tubeR * sa1);
+                const V3 p11 = c1 + n1 * (tubeR * ca1) + v3(0, 0, tubeR * sa1);
+                const V3 p10 = c1 + n1 * (tubeR * ca0) + v3(0, 0, tubeR * sa0);
+                addQuadUU(rims, p00, p10, p11, p01);
+            }
+            // Sloped outer net skirt from floor (z=0, slightly wider outside) up to bottom of rim (z=rimZ-tubeR)
+            const V3 top0 = c0 + n0 * 8.f + v3(0, 0, -tubeR);
+            const V3 top1 = c1 + n1 * 8.f + v3(0, 0, -tubeR);
+            const V3 bot0 = v3(c0.x + n0.x * 55.f, c0.y + n0.y * 55.f, 0.f);
+            const V3 bot1 = v3(c1.x + n1.x * 55.f, c1.y + n1.y * 55.f, 0.f);
+            addQuadUU(nets, bot0, bot1, top1, top0);
+        }
+    }
+    out.push_back(std::move(rims));
+    out.push_back(std::move(nets));
+}
+
+// Generate exact procedural hexagonal Dropshot arena:
+//  - Flat back walls at y = +/- 4655, side vertices at x = +/- 5375, height = 2020
+//  - Curved floor-to-wall and wall-to-ceiling ramps on all 6 walls
+void generateDropshotMeshes(std::vector<RawMesh>& out)
+{
+    out.clear();
+    const float H = DS_HEIGHT;
+    const float ay = DS_APOTHEM_Y;
+    const float cx = DS_CIRCUM_X;
+    const float hx = cx * 0.5f;
+    // Regular hexagon CCW in XY
+    const V3 hex[6] = {
+        v3(cx, 0.f, 0.f),
+        v3(hx, ay, 0.f),
+        v3(-hx, ay, 0.f),
+        v3(-cx, 0.f, 0.f),
+        v3(-hx, -ay, 0.f),
+        v3(hx, -ay, 0.f)
+    };
+    RawMesh walls;
+    for (int i = 0; i < 6; i++) {
+        addWallStripUU(walls, hex[i], hex[(i + 1) % 6], H, 220.f, 4);
+    }
+    out.push_back(std::move(walls));
+}
+
+void computeSafeOctagonBounds(const GridHost& g, float initX, float initY, float initDiag, float initZ,
+                              float& safeX, float& safeY, float& safeDiag, float& safeZMax)
+{
+    float sx = initX * UU_TO_BT, sy = initY * UU_TO_BT, sd = initDiag * UU_TO_BT, sz = initZ * UU_TO_BT;
+    for (int pass = 0; pass < 6; pass++) {
+        bool clean = true;
+        for (int iz = 0; iz < g.nz; iz++) {
+            const float cz0 = g.origin.z + iz * g.cell;
+            if (cz0 >= sz) continue;
+            for (int iy = 0; iy < g.ny; iy++) {
+                const float cy0 = g.origin.y + iy * g.cell, cy1 = cy0 + g.cell;
+                if (cy1 <= -sy || cy0 >= sy) continue;
+                const float ay = (cy0 <= 0.f && cy1 >= 0.f) ? 0.f : std::min(std::fabs(cy0), std::fabs(cy1));
+                for (int ix = 0; ix < g.nx; ix++) {
+                    const float cx0 = g.origin.x + ix * g.cell, cx1 = cx0 + g.cell;
+                    if (cx1 <= -sx || cx0 >= sx) continue;
+                    const float ax = (cx0 <= 0.f && cx1 >= 0.f) ? 0.f : std::min(std::fabs(cx0), std::fabs(cx1));
+                    if (ax + ay >= sd) continue;
+                    const int c = (iz * g.ny + iy) * g.nx + ix;
+                    if (g.cellStart[c] != g.cellStart[c + 1]) {
+                        if (cz0 > 1000.f * UU_TO_BT && cz0 < sz) {
+                            sz = cz0 - g.cell;
+                        } else if (ax > 0.45f * initX * UU_TO_BT && ay > 0.45f * initY * UU_TO_BT) {
+                            sd = std::min(sd, ax + ay - g.cell * 1.5f);
+                        } else if (ax / (sx + 1e-6f) > ay / (sy + 1e-6f)) {
+                            sx = std::min(sx, ax - g.cell);
+                        } else {
+                            sy = std::min(sy, ay - g.cell);
+                        }
+                        clean = false;
+                    }
+                }
+            }
+        }
+        if (clean) break;
+    }
+    safeX = std::max(0.f, sx);
+    safeY = std::max(0.f, sy);
+    safeDiag = std::max(0.f, sd);
+    safeZMax = std::max(0.f, sz);
+}
+
+bool buildArenaFromMeshes(ArenaHost& ah, std::vector<RawMesh>& rawMeshes,
+                          float extX_UU, float extY_UU, float height_UU, int hasSidePlanes,
+                          float cellUU, float ballRadiusUU,
+                          double gMinX, double gMaxX, double gMinY, double gMaxY, double gMinZ, double gMaxZ)
+{
+    ah.tris.clear(); ah.edgeInfo.clear(); ah.meshOf.clear(); ah.bvhOrderOf.clear();
+    ah.extentX = extX_UU * UU_TO_BT;
+    ah.extentY = extY_UU * UU_TO_BT;
+    ah.height  = height_UU * UU_TO_BT;
+    ah.hasSidePlanes = hasSidePlanes;
+
+    const int nMeshes = std::min((int)rawMeshes.size(), 16);
+    std::vector<QBvh> meshBvh;
+    std::vector<V3> meshLo, meshHi;
+    for (int mi = 0; mi < nMeshes; mi++) {
+        RawMesh& m = rawMeshes[mi];
+        if (m.t.empty()) {
+            meshBvh.push_back(QBvh{});
+            meshLo.push_back(v3(1e18f, 1e18f, 1e18f));
+            meshHi.push_back(v3(-1e18f, -1e18f, -1e18f));
+            ah.bvhOrderOf.push_back({});
+            continue;
+        }
+        const size_t base = ah.tris.size();
+        const QBvh qb = buildQBvh(m.v, m.t);
+        const std::vector<int> order = bvhOrder(qb);
+        meshBvh.push_back(qb);
+        float lo[3] = {3.4e38f, 3.4e38f, 3.4e38f}, hi[3] = {-3.4e38f, -3.4e38f, -3.4e38f};
+        for (auto& t : m.t)
+            for (int j = 0; j < 3; j++)
+                for (int k = 0; k < 3; k++) { lo[k] = std::min(lo[k], m.v[t[j]][k]); hi[k] = std::max(hi[k], m.v[t[j]][k]); }
+        meshLo.push_back({lo[0], lo[1], lo[2]}); meshHi.push_back({hi[0], hi[1], hi[2]});
+        if (order.size() != m.t.size()) return false;
+        { std::vector<std::array<int, 3>> t2; for (int i : order) t2.push_back(m.t[i]); m.t.swap(t2); }
+        ah.bvhOrderOf.push_back(order);
+        for (auto& t : m.t) {
+            TriData d;
+            auto V = [&](int i) { return V3{m.v[i][0], m.v[i][1], m.v[i][2]}; };
+            d.a = V(t[0]); d.b = V(t[1]); d.c = V(t[2]);
+            const V3 n = cross(d.b - d.a, d.c - d.a);
+            const float nl = len(n);
+            d.n = nl > 1e-12f ? (n * (1.f / nl)) : v3(0, 0, 1);
+            ah.tris.push_back(d);
+            ah.meshOf.push_back((uint8_t)mi);
+        }
+        // Compute internal edge info (exact Bullet btGenerateInternalEdgeInfo)
+        for (size_t ia = base; ia < ah.tris.size(); ia++) {
+            TriEdgeInfo info;
+            info.ang[0] = info.ang[1] = info.ang[2] = 6.283185307179586f;
+            info.flags = 0;
+            const V3 A[3] = {ah.tris[ia].a, ah.tris[ia].b, ah.tris[ia].c};
+            const float eqv = 0.0001f * 0.0001f;
+            for (size_t ib = base; ib < ah.tris.size(); ib++) {
+                if (ib == ia) continue;
+                const V3 B[3] = {ah.tris[ib].a, ah.tris[ib].b, ah.tris[ib].c};
+                if (len2(cross(B[1] - B[0], B[2] - B[0])) < eqv) continue;
+                if (len2(cross(A[1] - A[0], A[2] - A[0])) < eqv) continue;
+                int ns = 0, sa[3] = {-1, -1, -1}, sb[3] = {-1, -1, -1};
+                bool three = false;
+                for (int i = 0; i < 3 && !three; i++)
+                    for (int j = 0; j < 3; j++)
+                        if (len2(A[i] - B[j]) < eqv) {
+                            sa[ns] = i; sb[ns] = j; ns++;
+                            if (ns >= 3) { three = true; break; }
+                        }
+                if (three || ns != 2) continue;
+                if (sa[0] == 0 && sa[1] == 2) { sa[0] = 2; sa[1] = 0; std::swap(sb[0], sb[1]); }
+                info.flags |= TRI_HAS_INFO;
+                const int sumA = sa[0] + sa[1];
+                const int otherA = 3 - sumA;
+                V3 edge = A[sa[1]] - A[sa[0]];
+                const int otherB = 3 - (sb[0] + sb[1]);
+                const V3 tb0 = B[sb[1]], tb1 = B[sb[0]], tb2 = B[otherB];
+                V3 nA = cross(A[1] - A[0], A[2] - A[0]); nA = nA * (1.f / len(nA));
+                V3 nB = cross(tb1 - tb0, tb2 - tb0); nB = nB * (1.f / len(nB));
+                edge = edge * (1.f / len(edge));
+                V3 eca = cross(edge, nA); eca = eca * (1.f / len(eca));
+                if (dot(eca, A[otherA] - A[sa[0]]) < 0.f) eca = eca * -1.f;
+                V3 ecb = cross(edge, nB); ecb = ecb * (1.f / len(ecb));
+                if (dot(ecb, B[otherB] - B[sb[0]]) < 0.f) ecb = ecb * -1.f;
+                V3 calc = cross(eca, ecb);
+                const float l2 = len2(calc);
+                float corrected = 0.f;
+                bool convex = false;
+                if (!(l2 < 0.0001f)) {
+                    calc = calc * (1.f / sqrtf(l2));
+                    V3 cnA = cross(calc, eca); cnA = cnA * (1.f / len(cnA));
+                    const float angle2 = atan2f(dot(ecb, cnA), dot(ecb, eca));
+                    const float ang4 = 3.1415926535897932f - angle2;
+                    convex = dot(nA, ecb) < 0.f;
+                    corrected = convex ? ang4 : -ang4;
+                }
+                int e;
+                V3 ed;
+                if (sumA == 1) { e = 0; ed = A[0] - A[1]; }
+                else if (sumA == 2) { e = 2; ed = A[2] - A[0]; }
+                else { e = 1; ed = A[1] - A[2]; }
+                const V3 cnb = quatRotate(quatAxisAngle(ed, -corrected), nA);
+                if (dot(cnb, nB) < 0.f) info.flags |= (uint32_t)(TRI_SWAP0 << e);
+                info.ang[e] = -corrected;
+                if (convex) info.flags |= (uint32_t)(TRI_CONVEX0 << e);
+            }
+            ah.edgeInfo.push_back(info);
+        }
+    }
+    if (ah.tris.size() > 65535) { std::fprintf(stderr, "[arena] too many triangles\n"); return false; }
+    buildGridBounds(ah.ballGrid, ah.tris, cellUU, ballRadiusUU, gMinX, gMaxX, gMinY, gMaxY, gMinZ, gMaxZ);
+    buildBroadphase(ah, meshBvh, meshLo, meshHi, nMeshes, extX_UU, height_UU, hasSidePlanes);
+    ah.carGrid = ah.ballGrid;
+    buildGridBounds(ah.wheelGrid, ah.tris, 32.f, 56.f, gMinX, gMaxX, gMinY, gMaxY, gMinZ, gMaxZ);
+    computeSafeOctagonBounds(ah.ballGrid, extX_UU * 0.92f, extY_UU * 0.92f, (extX_UU + extY_UU) * 0.85f, height_UU * 0.88f,
+                             ah.ballSafeX, ah.ballSafeY, ah.ballSafeDiag, ah.ballSafeZMax);
+    computeSafeOctagonBounds(ah.wheelGrid, extX_UU * 0.92f, extY_UU * 0.92f, (extX_UU + extY_UU) * 0.85f, height_UU * 0.88f,
+                             ah.wheelSafeX, ah.wheelSafeY, ah.wheelSafeDiag, ah.wheelSafeZMax);
+    return true;
 }
 
 } // namespace
@@ -467,7 +790,43 @@ bool ArenaHost::load(const std::string& meshDir, float cellUU, float ballRadiusU
     };
     computeSafeOctagon(ballGrid, ballSafeX, ballSafeY, ballSafeDiag, ballSafeZMax);
     computeSafeOctagon(wheelGrid, wheelSafeX, wheelSafeY, wheelSafeDiag, wheelSafeZMax);
+    extentX = ARENA_EXTENT_X * UU_TO_BT;
+    extentY = ARENA_EXTENT_Y * UU_TO_BT;
+    height = ARENA_HEIGHT * UU_TO_BT;
+    hasSidePlanes = 1;
     return true;
+}
+
+bool ArenaHost::loadMode(const std::string& meshDir, int mode, float cellUU, float ballRadiusUU, float carRadiusUU)
+{
+    namespace fs = std::filesystem;
+    if (mode != MODE_HOOPS && mode != MODE_DROPSHOT) {
+        return load(meshDir, cellUU, ballRadiusUU, carRadiusUU);
+    }
+    const char* sub = (mode == MODE_HOOPS) ? "hoops" : "dropshot";
+    fs::path dir = fs::path(meshDir) / sub;
+    std::vector<fs::path> files;
+    if (fs::exists(dir) && fs::is_directory(dir)) {
+        for (auto& e : fs::directory_iterator(dir))
+            if (e.path().extension() == ".cmf") files.push_back(e.path());
+        std::sort(files.begin(), files.end());
+    }
+    std::vector<RawMesh> rawMeshes;
+    if (!files.empty()) {
+        for (auto& f : files) {
+            RawMesh m;
+            if (!readCmf(f, m)) { rawMeshes.clear(); break; }
+            rawMeshes.push_back(std::move(m));
+        }
+    }
+    if (mode == MODE_HOOPS) {
+        if (rawMeshes.empty()) generateHoopsMeshes(rawMeshes);
+        return buildArenaFromMeshes(*this, rawMeshes, HOOPS_EXTENT_X, HOOPS_EXTENT_Y, HOOPS_HEIGHT, 1,
+                                    48.f, 115.f, -3104.0, 3104.0, -3744.0, 3744.0, -64.0, 1920.0);
+    }
+    if (rawMeshes.empty()) generateDropshotMeshes(rawMeshes);
+    return buildArenaFromMeshes(*this, rawMeshes, DS_CIRCUM_X, DS_APOTHEM_Y, DS_HEIGHT, 0,
+                                48.f, 115.f, -5504.0, 5504.0, -4864.0, 4864.0, -64.0, 2112.0);
 }
 
 void ArenaHost::printStats() const

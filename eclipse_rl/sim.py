@@ -4,7 +4,8 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 
 import torch
 
@@ -14,7 +15,7 @@ CAR_EXT_W = 42
 PADS_W = 34
 CTL_W = 8
 N_PADS = 34
-LIB_VERSION = 5     # esim_version() of the library this file belongs to
+LIB_VERSION = 6     # esim_version() of the library this file belongs to
 
 BODY_OCTANE = 0
 BODY_DOMINUS = 1
@@ -31,6 +32,135 @@ BODIES: dict[str, int] = {
     "hybrid": BODY_HYBRID,
     "merc": BODY_MERC,
 }
+
+MODE_SOCCAR = 0
+MODE_HEATSEEKER = 1
+MODE_HOOPS = 2
+MODE_SNOWDAY = 3
+MODE_DROPSHOT = 4
+MODE_RUMBLE = 5
+
+MODES: dict[str, int] = {
+    "soccar": MODE_SOCCAR,
+    "heatseeker": MODE_HEATSEEKER,
+    "hoops": MODE_HOOPS,
+    "snowday": MODE_SNOWDAY,
+    "dropshot": MODE_DROPSHOT,
+    "rumble": MODE_RUMBLE,
+}
+
+DEMO_NORMAL = 0
+DEMO_ON_CONTACT = 1
+DEMO_DISABLED = 2
+
+PWR_NONE = 0
+PWR_SPIKES = 1
+PWR_PLUNGER = 2
+PWR_HAYMAKER = 3
+PWR_BOOT = 4
+PWR_MAGNET = 5
+PWR_GRAPPLE = 6
+PWR_DISRUPTOR = 7
+PWR_FREEZER = 8
+PWR_POWER_HITTER = 9
+PWR_SWAPPER = 10
+PWR_TORNADO = 11
+
+POWERUPS: dict[int, str] = {
+    PWR_NONE: "none",
+    PWR_SPIKES: "spikes",
+    PWR_PLUNGER: "plunger",
+    PWR_HAYMAKER: "haymaker",
+    PWR_BOOT: "boot",
+    PWR_MAGNET: "magnet",
+    PWR_GRAPPLE: "grapple",
+    PWR_DISRUPTOR: "disruptor",
+    PWR_FREEZER: "freezer",
+    PWR_POWER_HITTER: "power_hitter",
+    PWR_SWAPPER: "swapper",
+    PWR_TORNADO: "tornado",
+}
+
+DROPSHOT_TILES = 140
+
+
+def _build_dropshot_tile_positions() -> torch.Tensor:
+    dx = 768.0
+    dy = dx * math.sqrt(3.0) * 0.5
+    row_counts = (13, 12, 11, 10, 9, 8, 7)
+    pts = []
+    for side in (0, 1):
+        sgn = -1.0 if side == 0 else 1.0
+        for r, cnt in enumerate(row_counts):
+            cy = sgn * (r + 0.5) * dy
+            for c in range(cnt):
+                cx = (c - 0.5 * (cnt - 1)) * dx
+                pts.append((cx, cy))
+    return torch.tensor(pts, dtype=torch.float32)
+
+
+DROPSHOT_TILE_POSITIONS = _build_dropshot_tile_positions()
+
+
+class _EsimMutators(ctypes.Structure):
+    _fields_ = [
+        ("gravity", ctypes.c_float),
+        ("ball_radius", ctypes.c_float),
+        ("ball_restitution", ctypes.c_float),
+        ("ball_max_speed", ctypes.c_float),
+        ("boost_strength", ctypes.c_float),
+        ("boost_recharge", ctypes.c_float),
+        ("infinite_boost", ctypes.c_int32),
+        ("demo_mode", ctypes.c_int32),
+        ("car_max_speed", ctypes.c_float),
+    ]
+
+
+@dataclass
+class Mutators:
+    """Physics mutators supported across all game modes on GPU."""
+    gravity: float = -650.0
+    ball_radius: float = 91.24999
+    ball_restitution: float = 0.6
+    ball_max_speed: float = 6000.0
+    boost_strength: float = 1.0
+    boost_recharge: float = 0.0
+    infinite_boost: bool = False
+    demo_mode: int = DEMO_NORMAL        # 0=normal, 1=on_contact, 2=disabled
+    car_max_speed: float = 2300.0
+
+    @classmethod
+    def for_mode(cls, mode: int | str) -> "Mutators":
+        mid = _resolve_mode(mode)
+        if mid == MODE_HOOPS:
+            return cls(ball_radius=96.3831, ball_restitution=0.665)
+        if mid == MODE_SNOWDAY:
+            return cls(ball_radius=114.25, ball_restitution=0.1)
+        if mid == MODE_DROPSHOT:
+            return cls(ball_radius=100.2565, boost_recharge=10.0)
+        return cls()
+
+    def to_ctypes(self) -> _EsimMutators:
+        return _EsimMutators(
+            gravity=float(self.gravity),
+            ball_radius=float(self.ball_radius),
+            ball_restitution=float(self.ball_restitution),
+            ball_max_speed=float(self.ball_max_speed),
+            boost_strength=float(self.boost_strength),
+            boost_recharge=float(self.boost_recharge),
+            infinite_boost=1 if self.infinite_boost else 0,
+            demo_mode=int(self.demo_mode),
+            car_max_speed=float(self.car_max_speed),
+        )
+
+
+@dataclass
+class SimConfig:
+    """High-level configuration bundle for creating a Sim instance."""
+    mode: str | int = "soccar"
+    mutators: Mutators | None = None
+    body: int | str = "octane"
+    tick_skip: int = 8
 
 # Boost pad positions in the order the simulator reports them (Unreal units). Big pads first.
 PAD_POSITIONS = torch.tensor([
@@ -109,11 +239,32 @@ def _load_library() -> ctypes.CDLL:
     if hasattr(lib, "esim_rmsnorm_bwd"):
         lib.esim_rmsnorm_bwd.restype = i32
         lib.esim_rmsnorm_bwd.argtypes = [vp, vp, i32, vp, vp, i32, i32, vp, vp, vp, vp]
+    if hasattr(lib, "esim_arena_load_mode"):
+        lib.esim_arena_load_mode.argtypes = [ctypes.c_char_p, i32]
+        lib.esim_arena_load_mode.restype = vp
+    if hasattr(lib, "esim_create_mode"):
+        lib.esim_create_mode.argtypes = [vp, i32, i32, i32, i32, u32, i32, vp]
+        lib.esim_create_mode.restype = vp
+    if hasattr(lib, "esim_set_mutators"):
+        lib.esim_set_mutators.argtypes = [vp, vp]
+        lib.esim_set_mutators.restype = i32
+    if hasattr(lib, "esim_set_use_item_buf"):
+        lib.esim_set_use_item_buf.argtypes = [vp, vp]
+        lib.esim_set_use_item_buf.restype = i32
+    if hasattr(lib, "esim_export_mode_state"):
+        lib.esim_export_mode_state.argtypes = [vp, vp, vp, vp, vp, vp, vp, vp]
+        lib.esim_export_mode_state.restype = i32
+    if hasattr(lib, "esim_set_dropshot_state"):
+        lib.esim_set_dropshot_state.argtypes = [vp, vp, vp, vp, vp, vp]
+        lib.esim_set_dropshot_state.restype = i32
+    if hasattr(lib, "esim_set_rumble_state"):
+        lib.esim_set_rumble_state.argtypes = [vp, vp, vp, vp, vp, vp]
+        lib.esim_set_rumble_state.restype = i32
     return lib
 
 
 _lib: ctypes.CDLL | None = None
-_arenas: dict[tuple[str, int], int] = {}
+_arenas: dict[tuple[str, int, int], int] = {}
 
 
 def _get_lib() -> ctypes.CDLL:
@@ -244,14 +395,51 @@ def _check(ok: bool):
         raise RuntimeError("eclipse_sim: " + _get_lib().esim_last_error().decode(errors="replace"))
 
 
-def _arena(mesh_dir: str) -> int:
-    """The arena (collision meshes) is loaded once per process and GPU and shared by all Sim objects there."""
-    path = os.path.abspath(mesh_dir)
-    if not os.path.isdir(path):
+def _resolve_mode(mode: int | str) -> int:
+    if isinstance(mode, str):
+        key = mode.strip().lower()
+        if key not in MODES:
+            raise ValueError(f"Unknown mode {mode!r}; expected one of {list(MODES)}")
+        return MODES[key]
+    if not (0 <= int(mode) < len(MODES)):
+        raise ValueError(f"mode id must be in 0..{len(MODES) - 1}, got {mode}")
+    return int(mode)
+
+
+def _merge_mode_mutators(mode_id: int, mutators: Mutators | None) -> Mutators | None:
+    if mutators is None:
+        return None
+    if mode_id in (MODE_SOCCAR, MODE_HEATSEEKER, MODE_RUMBLE):
+        return mutators
+    base = Mutators.for_mode(mode_id)
+    default = Mutators()
+    return Mutators(
+        gravity=mutators.gravity if mutators.gravity != default.gravity else base.gravity,
+        ball_radius=mutators.ball_radius if mutators.ball_radius != default.ball_radius else base.ball_radius,
+        ball_restitution=mutators.ball_restitution if mutators.ball_restitution != default.ball_restitution else base.ball_restitution,
+        ball_max_speed=mutators.ball_max_speed if mutators.ball_max_speed != default.ball_max_speed else base.ball_max_speed,
+        boost_strength=mutators.boost_strength if mutators.boost_strength != default.boost_strength else base.boost_strength,
+        boost_recharge=mutators.boost_recharge if mutators.boost_recharge != default.boost_recharge else base.boost_recharge,
+        infinite_boost=mutators.infinite_boost if mutators.infinite_boost != default.infinite_boost else base.infinite_boost,
+        demo_mode=mutators.demo_mode if mutators.demo_mode != default.demo_mode else base.demo_mode,
+        car_max_speed=mutators.car_max_speed if mutators.car_max_speed != default.car_max_speed else base.car_max_speed,
+    )
+
+
+def _arena(mesh_dir: str, mode_id: int = MODE_SOCCAR) -> int:
+    """The arena (collision meshes or procedural extra-mode geometry) is loaded once per process, GPU, and mode."""
+    # Hoops/Dropshot share procedural geometry if no .cmf folder exists; Soccar-arena modes share soccar meshes.
+    arena_kind = mode_id if mode_id in (MODE_HOOPS, MODE_DROPSHOT) else MODE_SOCCAR
+    path = os.path.abspath(mesh_dir) if mesh_dir else ""
+    if arena_kind == MODE_SOCCAR and not os.path.isdir(path):
         raise FileNotFoundError(f"collision mesh folder not found: {path}")
-    key = (path, torch.cuda.current_device())
+    key = (path, torch.cuda.current_device(), arena_kind)
     if key not in _arenas:
-        h = _get_lib().esim_arena_load(path.encode())
+        lib = _get_lib()
+        if arena_kind == MODE_SOCCAR:
+            h = lib.esim_arena_load(path.encode())
+        else:
+            h = lib.esim_arena_load_mode(path.encode(), arena_kind)
         _check(h is not None)
         _arenas[key] = h
     return _arenas[key]
@@ -287,6 +475,13 @@ class State:
     touched: torch.Tensor       # [N, C] 0/1, touched the ball during the last step
     supersonic: torch.Tensor    # [N, C] 0/1
     pads: torch.Tensor          # [N, 34] 1 = available
+    # Extra-mode views (populated automatically for Dropshot, Heatseeker, and Rumble; None for Soccar)
+    tiles: torch.Tensor | None = field(default=None, kw_only=True)           # [N, 140] uint8 Dropshot tile damage (0/1/2)
+    ball_charge: torch.Tensor | None = field(default=None, kw_only=True)     # [N] int32 Dropshot ball charge (0/1/2)
+    target_team: torch.Tensor | None = field(default=None, kw_only=True)     # [N] int32 Heatseeker target team (-1/0/1)
+    powerup: torch.Tensor | None = field(default=None, kw_only=True)         # [N, C] int32 Rumble powerup id (0..11)
+    powerup_timer: torch.Tensor | None = field(default=None, kw_only=True)   # [N, C] float32 Rumble timer (s)
+    powerup_active: torch.Tensor | None = field(default=None, kw_only=True)  # [N, C] uint8 Rumble active flag (0/1)
 
     @staticmethod
     def from_tensor(s: torch.Tensor, n_cars: int) -> "State":
@@ -349,33 +544,52 @@ class StateExt(State):
 
 
 class Sim:
-    """A batch of independent Soccar matches on the GPU (all 6 Psyonix hitbox presets supported).
+    """A batch of independent Rocket League matches on the GPU.
 
-    n_cars: 2 (1v1), 4 (2v2) or 6 (3v3). Cars [0, n_cars/2) are blue, the rest orange.
+    Supports all 6 game modes ('soccar', 'heatseeker', 'hoops', 'snowday', 'dropshot', 'rumble'),
+    custom physics Mutators, and all 6 official Psyonix car hitbox presets.
+
+    n_cars: 2 (1v1), 4 (2v2) or 6 (3v3) (or asymmetric via n_blue). Cars [0, n_blue) are blue, the rest orange.
     body: 'octane' (default), 'dominus', 'plank', 'breakout', 'hybrid', or 'merc' (or int 0..5).
     One step = tick_skip physics ticks (120 Hz) with fixed controls.
-    Controls per car: throttle, steer, pitch, yaw, roll, jump, boost, handbrake (jump/boost/handbrake > 0.5 = pressed).
+    Controls per car: throttle, steer, pitch, yaw, roll, jump, boost, handbrake (jump/boost/handbrake > 0.5 = pressed),
+    plus optional 9th channel `use_item` for Rumble (or separate `use_item` tensor).
     """
 
     def __init__(self, mesh_dir: str, n_sims: int, n_cars: int = 2, tick_skip: int = 8, seed: int = 0,
-                 device: str | torch.device = "cuda", body: int | str = "octane", n_blue: int | None = None):
+                 device: str | torch.device = "cuda", body: int | str = "octane", n_blue: int | None = None,
+                 mode: int | str = "soccar", mutators: Mutators | None = None,
+                 config: SimConfig | None = None):
+        if config is not None:
+            mode = config.mode
+            if mutators is None:
+                mutators = config.mutators
+            body = config.body
+            tick_skip = config.tick_skip
         self.lib = _get_lib()
         self.device = torch.device(device)
         if self.device.type != "cuda":
             raise ValueError("Sim runs on CUDA only")
         if self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
+        self.mode_id = _resolve_mode(mode)
+        self.mode = next(k for k, v in MODES.items() if v == self.mode_id)
+        eff_mut = _merge_mode_mutators(self.mode_id, mutators)
+        self.mutators = eff_mut if eff_mut is not None else Mutators.for_mode(self.mode_id)
+        c_mut = eff_mut.to_ctypes() if eff_mut is not None else None
+        mut_ptr = ctypes.byref(c_mut) if c_mut is not None else ctypes.c_void_p(0)
         with torch.cuda.device(self.device):
-            if n_blue is not None:
-                if not hasattr(self.lib, "esim_create_asym"):
-                    raise RuntimeError("libeclipse_sim does not export esim_create_asym; rebuild after patching")
-                nb = int(n_blue)
-                no = int(n_cars) - nb
-                self.handle = self.lib.esim_create_asym(_arena(mesh_dir), n_sims, nb, no, tick_skip, seed & 0xFFFFFFFF)
-                self.n_blue = nb
+            arena_h = _arena(mesh_dir, self.mode_id)
+            nb = int(n_blue) if n_blue is not None else int(n_cars) // 2
+            no = int(n_cars) - nb
+            if self.mode_id == MODE_SOCCAR and eff_mut is None and n_blue is None:
+                self.handle = self.lib.esim_create(arena_h, n_sims, n_cars, tick_skip, seed & 0xFFFFFFFF)
+            elif self.mode_id == MODE_SOCCAR and eff_mut is None and n_blue is not None:
+                self.handle = self.lib.esim_create_asym(arena_h, n_sims, nb, no, tick_skip, seed & 0xFFFFFFFF)
             else:
-                self.handle = self.lib.esim_create(_arena(mesh_dir), n_sims, n_cars, tick_skip, seed & 0xFFFFFFFF)
-                self.n_blue = int(n_cars) // 2
+                self.handle = self.lib.esim_create_mode(arena_h, n_sims, nb, no, tick_skip, seed & 0xFFFFFFFF,
+                                                        self.mode_id, mut_ptr)
+            self.n_blue = nb
         _check(self.handle is not None)
         self.n_sims, self.n_cars, self.tick_skip = n_sims, n_cars, tick_skip
         self.body_id = _resolve_body(body)
@@ -394,13 +608,119 @@ class Sim:
         self.done = torch.zeros(n_sims, dtype=torch.uint8, device=self.device)
         self._state_view = State.from_tensor(self.state, n_cars)
         self._final_view = State.from_tensor(self.final_state, n_cars)
+
+        # Allocate mode-specific GPU state tensors only for modes that use them
+        self.tiles: torch.Tensor | None = None
+        self.ball_charge: torch.Tensor | None = None
+        self.target_team: torch.Tensor | None = None
+        self.powerup: torch.Tensor | None = None
+        self.powerup_timer: torch.Tensor | None = None
+        self.powerup_active: torch.Tensor | None = None
+        self._use_item: torch.Tensor | None = None
+        if self.mode_id == MODE_DROPSHOT:
+            self.tiles = torch.zeros(n_sims, DROPSHOT_TILES, dtype=torch.uint8, device=self.device)
+            self.ball_charge = torch.zeros(n_sims, dtype=torch.int32, device=self.device)
+        elif self.mode_id == MODE_HEATSEEKER:
+            self.target_team = torch.full((n_sims,), -1, dtype=torch.int32, device=self.device)
+        elif self.mode_id == MODE_RUMBLE:
+            self.powerup = torch.zeros(n_sims, n_cars, dtype=torch.int32, device=self.device)
+            self.powerup_timer = torch.full((n_sims, n_cars), 10.0, dtype=torch.float32, device=self.device)
+            self.powerup_active = torch.zeros(n_sims, n_cars, dtype=torch.uint8, device=self.device)
+            self._use_item = torch.zeros(n_sims, n_cars, dtype=torch.uint8, device=self.device)
+            with torch.cuda.device(self.device):
+                _check(self.lib.esim_set_use_item_buf(self.handle, ctypes.c_void_p(self._use_item.data_ptr())) == 0)
+        self._attach_mode_views(self._state_view)
+        self._attach_mode_views(self._final_view)
         self.export()
+
+    def _attach_mode_views(self, view: State) -> None:
+        view.tiles = self.tiles
+        view.ball_charge = self.ball_charge
+        view.target_team = self.target_team
+        view.powerup = self.powerup
+        view.powerup_timer = self.powerup_timer
+        view.powerup_active = self.powerup_active
+
+    def _prepare_controls(self, controls: torch.Tensor, use_item: torch.Tensor | None = None) -> None:
+        if controls.shape[-1] == CTL_W + 1:
+            self.controls.copy_(controls[..., :CTL_W])
+            if self._use_item is not None:
+                self._use_item.copy_((controls[..., CTL_W] > 0.5).to(torch.uint8))
+        else:
+            self.controls.copy_(controls)
+            if self._use_item is not None:
+                if use_item is not None:
+                    self._use_item.copy_((use_item > 0.5).to(torch.uint8))
+                else:
+                    self._use_item.zero_()
+
+    def export_mode_state(self) -> None:
+        """Refresh mode-specific GPU tensors (tiles, ball_charge, target_team, powerup/timer/active)."""
+        if self.mode_id not in (MODE_DROPSHOT, MODE_HEATSEEKER, MODE_RUMBLE):
+            return
+        nil = ctypes.c_void_p(0)
+        ptr = lambda t: ctypes.c_void_p(t.data_ptr()) if t is not None else nil
+        self._call(
+            self.lib.esim_export_mode_state,
+            ptr(self.tiles), ptr(self.ball_charge), ptr(self.target_team),
+            ptr(self.powerup), ptr(self.powerup_timer), ptr(self.powerup_active),
+        )
+
+    def set_mutators(self, mutators: Mutators | None) -> None:
+        """Update physics mutators live on this Sim (invalidates cached CUDA graphs)."""
+        eff = _merge_mode_mutators(self.mode_id, mutators)
+        self.mutators = eff if eff is not None else Mutators.for_mode(self.mode_id)
+        c_mut = eff.to_ctypes() if eff is not None else None
+        mut_ptr = ctypes.byref(c_mut) if c_mut is not None else ctypes.c_void_p(0)
+        with torch.cuda.device(self.device):
+            _check(self.lib.esim_set_mutators(self.handle, mut_ptr) == 0)
+
+    def set_dropshot_state(self, tiles: torch.Tensor | None = None, ball_charge: torch.Tensor | None = None,
+                           last_team: torch.Tensor | None = None, mask: torch.Tensor | None = None) -> State:
+        """Set Dropshot tile damage [N, 140] uint8, ball charge [N] int32, and/or last touching team [N] int32."""
+        if self.mode_id != MODE_DROPSHOT:
+            raise RuntimeError("set_dropshot_state is only valid in dropshot mode")
+        nil = ctypes.c_void_p(0)
+        t_in = None if tiles is None else tiles.to(device=self.device, dtype=torch.uint8).contiguous()
+        c_in = None if ball_charge is None else ball_charge.to(device=self.device, dtype=torch.int32).contiguous()
+        l_in = None if last_team is None else last_team.to(device=self.device, dtype=torch.int32).contiguous()
+        if t_in is not None and t_in.shape != (self.n_sims, DROPSHOT_TILES):
+            raise ValueError(f"Expected tiles shape {(self.n_sims, DROPSHOT_TILES)}, got {tuple(t_in.shape)}")
+        self._call(
+            self.lib.esim_set_dropshot_state,
+            t_in if t_in is not None else nil,
+            c_in if c_in is not None else nil,
+            l_in if l_in is not None else nil,
+            self._as_mask(mask),
+        )
+        return self.export()
+
+    def set_rumble_state(self, powerup: torch.Tensor | None = None, timer: torch.Tensor | None = None,
+                         active: torch.Tensor | None = None, mask: torch.Tensor | None = None) -> State:
+        """Set Rumble powerup IDs [N, C] int32, timers [N, C] float32, and/or active flags [N, C] uint8."""
+        if self.mode_id != MODE_RUMBLE:
+            raise RuntimeError("set_rumble_state is only valid in rumble mode")
+        nil = ctypes.c_void_p(0)
+        p_in = None if powerup is None else powerup.to(device=self.device, dtype=torch.int32).contiguous()
+        t_in = None if timer is None else timer.to(device=self.device, dtype=torch.float32).contiguous()
+        a_in = None if active is None else active.to(device=self.device, dtype=torch.uint8).contiguous()
+        if p_in is not None and p_in.shape != (self.n_sims, self.n_cars):
+            raise ValueError(f"Expected powerup shape {(self.n_sims, self.n_cars)}, got {tuple(p_in.shape)}")
+        self._call(
+            self.lib.esim_set_rumble_state,
+            p_in if p_in is not None else nil,
+            t_in if t_in is not None else nil,
+            a_in if a_in is not None else nil,
+            self._as_mask(mask),
+        )
+        return self.export()
 
     @property
     def ext_state(self) -> torch.Tensor:
         if self._ext_state is None:
             self._ext_state = torch.zeros(self.n_sims, self.ext_width, device=self.device)
             self._ext_view = StateExt.from_tensor(self._ext_state, self.n_cars)
+            self._attach_mode_views(self._ext_view)
         return self._ext_state
 
     @property
@@ -441,24 +761,27 @@ class Sim:
         self._call(self.lib.esim_set_state, src, self._as_mask(mask))
         return self.export()
 
-    def step(self, controls: torch.Tensor) -> torch.Tensor:
-        """controls: [n_sims, n_cars, 8]. Returns goal [n_sims] (0 none, 1 blue scored, 2 orange scored).
+    def step(self, controls: torch.Tensor, use_item: torch.Tensor | None = None) -> torch.Tensor:
+        """controls: [n_sims, n_cars, 8] (or [n_sims, n_cars, 9] with 9th channel = use_item for Rumble).
+        Returns goal [n_sims] (0 none, 1 blue scored, 2 orange scored).
         A sim with a goal already starts the next kickoff."""
-        self.controls.copy_(controls)   # fixed buffer: the CUDA graph inside the library keeps its address
+        self._prepare_controls(controls, use_item)
         self._call(self.lib.esim_step, self.controls, self.goal)
         return self.goal
 
     def transition(self, controls: torch.Tensor, max_ticks: int = 0,
-                   no_touch_ticks: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+                   no_touch_ticks: int = 0, use_item: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Step for training. Returns goal [n_sims] and done [n_sims]: 0 running, 1 goal, 2 time limit.
 
         Afterwards final_view() is the state at the end of the step, for rewards, and view() the state to act on next:
         matches that are done already have a new kickoff there. No export() needed.
         max_ticks limits the length of an episode, no_touch_ticks the time without a ball touch (0 = off).
         """
-        self.controls.copy_(controls)
+        self._prepare_controls(controls, use_item)
         self._call(self.lib.esim_transition, self.controls, self.goal, self.done, self.final_state, self.state,
                    max_ticks, no_touch_ticks)
+        if self.mode_id in (MODE_DROPSHOT, MODE_HEATSEEKER, MODE_RUMBLE):
+            self.export_mode_state()
         return self.goal, self.done
 
     def predict_ball(self, n_steps: int, tick_skip: int | None = None, state: torch.Tensor | None = None) -> torch.Tensor:
@@ -528,10 +851,14 @@ class Sim:
     def export_ext(self) -> StateExt:
         buf = self.ext_state
         self._call(self.lib.esim_export_ext, buf)
+        if self.mode_id in (MODE_DROPSHOT, MODE_HEATSEEKER, MODE_RUMBLE):
+            self.export_mode_state()
         return self._ext_view
 
     def export(self) -> State:
         self._call(self.lib.esim_export, self.state)
+        if self.mode_id in (MODE_DROPSHOT, MODE_HEATSEEKER, MODE_RUMBLE):
+            self.export_mode_state()
         return self._state_view
 
     def view(self) -> State:

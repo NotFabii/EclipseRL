@@ -70,7 +70,8 @@ constexpr int BALL_MAX_ROWS = BALL_MANIFOLDS * MANIFOLD_POINTS + 1;
 // Ball–world contact (RocketSim "m_isSpecial"): all manifold points are averaged into one contact
 // (normal = sum/count, not normalized; lever arm = normal * -mean center–point distance). vExt = v + gravity impulse.
 // Returns false if there is no contact. nAvg/distAvg for the push row.
-ESIM_HD bool ballWorldRows(const BallState& b, const Manifold* man, V3 v, V3 vExt, V3 w, Row1& nr, Row1& fr, V3& nAvg, float& distAvg)
+ESIM_HD bool ballWorldRows(const BallState& b, const Manifold* man, V3 v, V3 vExt, V3 w, Row1& nr, Row1& fr, V3& nAvg, float& distAvg,
+                           float invI = BALL_INV_I, float restitution = BALL_RESTITUTION)
 {
     int count = 0;
     V3 nSum = zero3();
@@ -89,10 +90,10 @@ ESIM_HD bool ballWorldRows(const BallState& b, const Manifold* man, V3 v, V3 vEx
     const float dist = dSum / cnt;
     nAvg = n; distAvg = dist;
     const V3 rel = n * -dist;
-    rowSetup(nr, n, rel, BALL_INV_MASS, BALL_INV_I);
+    rowSetup(nr, n, rel, BALL_INV_MASS, invI);
     // restitution from the velocity without external impulse
     const float relVel = dot(n, v + cross(w, rel));
-    float rest = BALL_RESTITUTION * -relVel;
+    float rest = restitution * -relVel;
     if (rest <= 0.f) rest = 0.f;
     const float relVel2 = dot(n, vExt) + dot(nr.rxn, w);
     nr.rhs = (rest - relVel2) * nr.jacInv;
@@ -104,7 +105,7 @@ ESIM_HD bool ballWorldRows(const BallState& b, const Manifold* man, V3 v, V3 vEx
     const float l2 = dot(lat, lat);
     if (l2 > 1.1920929e-7f) lat = lat * (1.f / sqrtf(l2));
     else { V3 q; planeSpace(n, lat, q); }
-    rowSetup(fr, lat, rel, BALL_INV_MASS, BALL_INV_I);
+    rowSetup(fr, lat, rel, BALL_INV_MASS, invI);
     const float rvf = dot(lat, vExt) + dot(fr.rxn, w);
     fr.rhs = -rvf * fr.jacInv;
     return true;
@@ -113,7 +114,8 @@ ESIM_HD bool ballWorldRows(const BallState& b, const Manifold* man, V3 v, V3 vEx
 // Split impulse (Bullet resolveSplitPenetrationImpulse): all original contact points (penetration -> push,
 // otherwise rhs 0) followed by the averaged row (rhs 0), 10 Gauss-Seidel iterations, lower limit 0.
 // Result: push and turn velocity.
-ESIM_HD void ballPush(const BallState& b, const Manifold* man, bool haveAvg, V3 nAvg, float distAvg, V3& push, V3& turn)
+ESIM_HD void ballPush(const BallState& b, const Manifold* man, bool haveAvg, V3 nAvg, float distAvg, V3& push, V3& turn,
+                      float invI = BALL_INV_I)
 {
     push = zero3(); turn = zero3();
     Row1 rows[BALL_MAX_ROWS];
@@ -124,7 +126,7 @@ ESIM_HD void ballPush(const BallState& b, const Manifold* man, bool haveAvg, V3 
         for (int i = 0; i < man[m].n; i++) {
             const MPoint& q = man[m].p[i];
             Row1& r = rows[nr++];
-            rowSetup(r, q.n, q.locA, BALL_INV_MASS, BALL_INV_I);
+            rowSetup(r, q.n, q.locA, BALL_INV_MASS, invI);
             r.rhs = q.dist < 0.f ? (-q.dist * SOLVER_ERP2 / TICK_DT) * r.jacInv : 0.f;
             r.lo = 0.f; r.hi = 1e10f;
             if (q.dist < 0.f) anyPen = true;
@@ -133,7 +135,7 @@ ESIM_HD void ballPush(const BallState& b, const Manifold* man, bool haveAvg, V3 
     if (!anyPen) return;   // all rhs 0 -> Bullet stops after the first iteration without effect
     if (haveAvg) {
         Row1& r = rows[nr++];
-        rowSetup(r, nAvg, nAvg * -distAvg, BALL_INV_MASS, BALL_INV_I);
+        rowSetup(r, nAvg, nAvg * -distAvg, BALL_INV_MASS, invI);
         r.rhs = 0.f; r.lo = 0.f; r.hi = 1e10f;
     }
     for (int it = 0; it < SOLVER_ITERATIONS; it++)
@@ -141,28 +143,35 @@ ESIM_HD void ballPush(const BallState& b, const Manifold* man, bool haveAvg, V3 
 }
 
 // Ball-arena contact solve kept noinline so open-air ball ticks reserve zero manifold/row stack.
-ESIM_HD_NOINLINE void ballTickArenaContact(const ArenaView& A, BallState& b, V3 ext)
+ESIM_HD_NOINLINE void ballTickArenaContact(const ArenaView& A, BallState& b, V3 ext,
+                                           const SimCfg& cfg = simCfgDefaultSoccar(), bool skipFloor = false)
 {
+    const float r = cfg.ballR_BT();
+    const float invI = cfg.ballInvI();
+    const float thr = cfg.ballContactThr();
+    const float rest = cfg.ballRestitutionVal();
+    const float fric = cfg.ballFrictionVal();
+    const bool snow = cfg.mode == MODE_SNOWDAY;
     const V3 vExt = b.vel + ext;
     V3 dLin = zero3(), dAng = zero3();
     Manifold man[BALL_MANIFOLDS];
-    if (ballArenaContacts(A, man, b.pos, identity3(), BALL_R_BT, BALL_CONTACT_THR)) {
+    if (ballArenaContacts(A, man, b.pos, identity3(), r, thr, snow, skipFloor)) {
         Row1 nr, fr;
         V3 nAvg = zero3();
         float distAvg = 0.f;
-        const bool have = ballWorldRows(b, man, b.vel, vExt, b.ang, nr, fr, nAvg, distAvg);
+        const bool have = ballWorldRows(b, man, b.vel, vExt, b.ang, nr, fr, nAvg, distAvg, invI, rest);
         if (have) {
             for (int it = 0; it < SOLVER_ITERATIONS; it++) {
                 rowSolve(nr, BALL_INV_MASS, dLin, dAng);
                 if (nr.applied > 0.f) {
-                    fr.lo = -BALL_FRICTION * nr.applied;
-                    fr.hi = BALL_FRICTION * nr.applied;
+                    fr.lo = -fric * nr.applied;
+                    fr.hi = fric * nr.applied;
                     rowSolve(fr, BALL_INV_MASS, dLin, dAng);
                 }
             }
         }
         V3 push, turn;
-        ballPush(b, man, have, nAvg, distAvg, push, turn);
+        ballPush(b, man, have, nAvg, distAvg, push, turn, invI);
         (void)turn;
         b.vel = b.vel + dLin + ext;
         b.ang = b.ang + dAng;
@@ -176,43 +185,92 @@ ESIM_HD_NOINLINE void ballTickArenaContact(const ArenaView& A, BallState& b, V3 
 
 // Zero-stack exact ball tick when ball is guaranteed inside the mesh-free interior (open air OR flat floor z=0).
 // Mathematically identical to Bullet's 10-iteration solver on a single z=0 plane (normal and tangential rows decouple!).
-ESIM_HD void ballTickSafeInterior(BallState& b)
+ESIM_HD void ballTickSafeInterior(BallState& b, const SimCfg& cfg = simCfgDefaultSoccar(), bool skipFloor = false)
 {
-    b.sleeping = isZero(b.vel) && isZero(b.ang) && (b.pos.z <= (BALL_REST_Z + 1.f) * UU_TO_BT);
+    if (cfg.isDefaultSoccar && !skipFloor) {
+        b.sleeping = isZero(b.vel) && isZero(b.ang) && (b.pos.z <= (BALL_REST_Z + 1.f) * UU_TO_BT);
+        if (b.sleeping) return;
+        b.vel *= powf(1.f - BALL_DRAG, TICK_DT);
+        const V3 ext = v3(0.f, 0.f, GRAVITY_Z * UU_TO_BT * TICK_DT);
+        const float dist = b.pos.z - BALL_R_BT;
+        if (dist >= BALL_CONTACT_THR) {
+            b.vel += ext;
+            b.pos += b.vel * TICK_DT;
+            return;
+        }
+        const V3 vExt = b.vel + ext;
+        V3 dLin = zero3(), dAng = zero3();
+        float rest = BALL_RESTITUTION * -b.vel.z;
+        if (rest < 0.f) rest = 0.f;
+        const float nrApplied = fmaxf(0.f, (rest - vExt.z) * BALL_MASS_BT);
+        dLin.z = BALL_INV_MASS * nrApplied;
+        if (nrApplied > 0.f) {
+            const float r = BALL_R_BT;
+            const float vx = vExt.x - b.ang.y * r;
+            const float vy = vExt.y + b.ang.x * r;
+            const float l2 = vx * vx + vy * vy;
+            if (l2 > 1.1920929e-7f) {
+                const float invL = 1.f / sqrtf(l2);
+                const float lx = vx * invL, ly = vy * invL;
+                const float denom = BALL_INV_MASS + r * r * BALL_INV_I;
+                const float fMax = BALL_FRICTION * nrApplied;
+                const float rvf = l2 * invL;
+                float fi = -rvf / denom;
+                if (fi < -fMax) fi = -fMax;
+                else if (fi > fMax) fi = fMax;
+                dLin.x = lx * (BALL_INV_MASS * fi);
+                dLin.y = ly * (BALL_INV_MASS * fi);
+                dAng.x = (r * ly) * (BALL_INV_I * fi);
+                dAng.y = (-r * lx) * (BALL_INV_I * fi);
+            }
+        }
+        const float pushZ = dist < 0.f ? (-dist * SOLVER_ERP2 / TICK_DT) : 0.f;
+        b.vel = b.vel + dLin + ext;
+        b.ang = b.ang + dAng;
+        b.pos.z += pushZ * TICK_DT;
+        b.pos += b.vel * TICK_DT;
+        return;
+    }
+    const bool snow = cfg.mode == MODE_SNOWDAY;
+    const float rFloor = snow ? (PUCK_HALF_H * UU_TO_BT) : cfg.ballR_BT();
+    const float invI = cfg.ballInvI();
+    const float thr = cfg.ballContactThr();
+    const float restC = cfg.ballRestitutionVal();
+    const float fricC = cfg.ballFrictionVal();
+    b.sleeping = !skipFloor && isZero(b.vel) && isZero(b.ang) && (b.pos.z <= (cfg.ballRestZ_UU() + 1.f) * UU_TO_BT);
     if (b.sleeping) return;
     b.vel *= powf(1.f - BALL_DRAG, TICK_DT);
-    const V3 ext = v3(0.f, 0.f, GRAVITY_Z * UU_TO_BT * TICK_DT);
-    const float dist = b.pos.z - BALL_R_BT;
-    if (dist >= BALL_CONTACT_THR) {
+    const V3 ext = v3(0.f, 0.f, cfg.gravity * UU_TO_BT * TICK_DT);
+    const float dist = b.pos.z - rFloor;
+    if (skipFloor || dist >= thr) {
         b.vel += ext;
         b.pos += b.vel * TICK_DT;
         return;
     }
     const V3 vExt = b.vel + ext;
     V3 dLin = zero3(), dAng = zero3();
-    // Single floor contact: n = (0,0,1), rel = (0,0,-r) -> rxn = 0 -> decoupled normal & friction!
-    float rest = BALL_RESTITUTION * -b.vel.z;
+    float rest = restC * -b.vel.z;
     if (rest < 0.f) rest = 0.f;
     const float nrApplied = fmaxf(0.f, (rest - vExt.z) * BALL_MASS_BT);
     dLin.z = BALL_INV_MASS * nrApplied;
     if (nrApplied > 0.f) {
-        const float r = BALL_R_BT;
+        const float r = rFloor;
         const float vx = vExt.x - b.ang.y * r;
         const float vy = vExt.y + b.ang.x * r;
         const float l2 = vx * vx + vy * vy;
         if (l2 > 1.1920929e-7f) {
             const float invL = 1.f / sqrtf(l2);
             const float lx = vx * invL, ly = vy * invL;
-            const float denom = BALL_INV_MASS + r * r * BALL_INV_I;
-            const float fMax = BALL_FRICTION * nrApplied;
+            const float denom = BALL_INV_MASS + r * r * invI;
+            const float fMax = fricC * nrApplied;
             const float rvf = l2 * invL;
             float fi = -rvf / denom;
             if (fi < -fMax) fi = -fMax;
             else if (fi > fMax) fi = fMax;
             dLin.x = lx * (BALL_INV_MASS * fi);
             dLin.y = ly * (BALL_INV_MASS * fi);
-            dAng.x = (r * ly) * (BALL_INV_I * fi);
-            dAng.y = (-r * lx) * (BALL_INV_I * fi);
+            dAng.x = (r * ly) * (invI * fi);
+            dAng.y = (-r * lx) * (invI * fi);
         }
     }
     const float pushZ = dist < 0.f ? (-dist * SOLVER_ERP2 / TICK_DT) : 0.f;
@@ -223,32 +281,52 @@ ESIM_HD void ballTickSafeInterior(BallState& b)
 }
 
 // One ball tick without cars: zero-stack fast path in open air / flat floor, noinline contact solve near walls/corners.
-ESIM_HD void ballTickAlone(const ArenaView& A, BallState& b)
+ESIM_HD void ballTickAlone(const ArenaView& A, BallState& b, const SimCfg& cfg = simCfgDefaultSoccar(), bool skipFloor = false)
 {
-    if (inBallSafe(A, b.pos)) {
-        ballTickSafeInterior(b);
+    const float r = cfg.ballR_BT();
+    const float extraR = fmaxf(0.f, r - BALL_R_BT);
+    const bool inSafe = (extraR == 0.f) ? inBallSafe(A, b.pos) : inBallSafeR(A, b.pos, extraR);
+    if (inSafe) {
+        ballTickSafeInterior(b, cfg, skipFloor);
         return;
     }
-    if (isZero(b.vel) && isZero(b.ang)) {
-        if (b.pos.z <= (BALL_REST_Z + 1.f) * UU_TO_BT) { b.sleeping = 1; return; }
+    const bool snow = cfg.mode == MODE_SNOWDAY;
+    if (!skipFloor && isZero(b.vel) && isZero(b.ang)) {
+        if (b.pos.z <= (cfg.ballRestZ_UU() + 1.f) * UU_TO_BT) { b.sleeping = 1; return; }
         Manifold man[BALL_MANIFOLDS];
-        if (ballArenaContacts(A, man, b.pos, identity3(), BALL_R_BT, BALL_CONTACT_THR)) { b.sleeping = 1; return; }
+        if (ballArenaContacts(A, man, b.pos, identity3(), r, cfg.ballContactThr(), snow, skipFloor)) { b.sleeping = 1; return; }
     }
     b.sleeping = 0;
     b.vel *= powf(1.f - BALL_DRAG, TICK_DT);
-    const V3 ext = v3(0.f, 0.f, GRAVITY_Z * UU_TO_BT * TICK_DT);
-    ballTickArenaContact(A, b, ext);
+    const V3 ext = v3(0.f, 0.f, (cfg.isDefaultSoccar ? GRAVITY_Z : cfg.gravity) * UU_TO_BT * TICK_DT);
+    ballTickArenaContact(A, b, ext, cfg, skipFloor);
 }
 
 // end of tick: velocity cache, clamping (RocketSim Ball::_FinishPhysicsTick)
-ESIM_HD void ballFinish(BallState& b)
+ESIM_HD void ballFinish(BallState& b, const SimCfg& cfg = simCfgDefaultSoccar())
 {
     if (!isZero(b.velCache)) { b.vel += b.velCache; b.velCache = zero3(); }
-    const float vmax = BALL_MAX_SPEED * UU_TO_BT;
+    if (cfg.mode == MODE_SNOWDAY) {
+        // Upright torque stability: damp horizontal tumble while letting puck spin freely around Z
+        b.ang.x *= 0.90f;
+        b.ang.y *= 0.90f;
+    }
+    const float vmax = (cfg.isDefaultSoccar ? BALL_MAX_SPEED : cfg.ballMaxSpeed) * UU_TO_BT;
     if (len2(b.vel) > vmax * vmax) b.vel = normalized(b.vel) * vmax;
     if (len2(b.ang) > BALL_MAX_ANG_SPEED * BALL_MAX_ANG_SPEED) b.ang = normalized(b.ang) * BALL_MAX_ANG_SPEED;
 }
 
 ESIM_HD bool ballScored(const BallState& b) { return fabsf(b.pos.y) * BT_TO_UU > GOAL_THRESHOLD_Y + BALL_RADIUS; }
+
+// Mode-aware goal check: returns 0 = none, 1 = blue scored, 2 = orange scored.
+ESIM_HD int ballScoredMode(const BallState& b, const SimCfg& cfg)
+{
+    if (cfg.isDefaultSoccar) {
+        return fabsf(b.pos.y) * BT_TO_UU > GOAL_THRESHOLD_Y + BALL_RADIUS ? (b.pos.y > 0.f ? 1 : 2) : 0;
+    }
+    if (cfg.mode == MODE_HOOPS) return hoopsCheckGoal(b.pos, b.vel);
+    if (cfg.mode == MODE_DROPSHOT) return dropshotCheckGoal(b.pos, cfg.ballRadius);
+    return fabsf(b.pos.y) * BT_TO_UU > GOAL_THRESHOLD_Y + cfg.ballRadius ? (b.pos.y > 0.f ? 1 : 2) : 0;
+}
 
 } // namespace esim

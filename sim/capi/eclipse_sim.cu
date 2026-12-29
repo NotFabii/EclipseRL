@@ -25,7 +25,7 @@ static thread_local std::string g_err;
 #define CKR(x, ret) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { g_err = std::string(#x) + ": " + cudaGetErrorString(e_); return ret; } } while (0)
 
 ESIM_API const char* esim_last_error() { return g_err.c_str(); }
-ESIM_API int esim_version() { return 5; }
+ESIM_API int esim_version() { return 6; }
 
 __constant__ CarConst cBodies[N_BODIES];
 
@@ -245,17 +245,23 @@ __device__ __forceinline__ unsigned hmix(unsigned a, unsigned b, unsigned c)
 }
 
 template <int NC>
-__device__ __noinline__ void kickoffT(BallState& ball, CarState* cars, PadState& pads, int& tick, unsigned key, float spawnZ, int nBlue)
+__device__ __noinline__ void kickoffT(BallState& ball, CarState* cars, PadState& pads, int& tick, unsigned key, float spawnZ, int nBlue,
+                                      const SimCfg& cfg = simCfgDefaultSoccar())
 {
     ball = {};
-    ball.pos = v3(0.f, 0.f, BALL_REST_Z * UU_TO_BT);
+    ball.pos = v3(0.f, 0.f, cfg.ballRestZ_UU() * UU_TO_BT);
+    if (cfg.mode == MODE_HOOPS) {
+        ball.vel = v3(0.f, 0.f, HOOPS_KICKOFF_POPUP_VZ * UU_TO_BT);
+        ball.sleeping = 0;
+    }
     padsInit(pads);
     tick = 0;
+    const float initBoost = cfg.infiniteBoost ? 100.f : 33.3f;
     for (int c = 0; c < NC; c++) {
         cars[c] = {};
         cars[c].team = c < nBlue ? 0 : 1;
         cars[c].rot = identity3();
-        cars[c].boost = 33.3f;
+        cars[c].boost = initBoost;
         cars[c].onGround = 1;
         cars[c].bumpOther = -1; cars[c].ballTouchTick = -1; cars[c].extraImpulseTick = -1000000;
     }
@@ -266,17 +272,19 @@ __device__ __noinline__ void kickoffT(BallState& ball, CarState* cars, PadState&
         const int t = order[i]; order[i] = order[j]; order[j] = t;
     }
     (void)spawnZ;
-    kickoffCars(cars, NC, order);
+    if (cfg.isDefaultSoccar) kickoffCars(cars, NC, order);
+    else kickoffCarsMode(cars, NC, order, cfg.mode, initBoost);
     for (int c = 0; c < NC; c++) cars[c].rngState = (int)hmix(key, (unsigned)c, 11u);
 }
 
 template <int NC>
-__device__ __noinline__ void kickoffKeepBroadphaseT(BallState& ball, CarState* cars, PadState& pads, int& tick, unsigned key, float spawnZ, int nBlue)
+__device__ __noinline__ void kickoffKeepBroadphaseT(BallState& ball, CarState* cars, PadState& pads, int& tick, unsigned key, float spawnZ, int nBlue,
+                                                    const SimCfg& cfg = simCfgDefaultSoccar())
 {
     const int savedTick = tick;
     BpSave bs;
     bpSave(bs, ball, cars, NC);
-    kickoffT<NC>(ball, cars, pads, tick, key, spawnZ, nBlue);
+    kickoffT<NC>(ball, cars, pads, tick, key, spawnZ, nBlue, cfg);
     bpRestore(bs, ball, cars, NC);
     tick = savedTick;
 }
@@ -323,7 +331,61 @@ struct Aux {
     uint32_t* dCounter;     // [1] monotonic step counter on GPU (for graph reuse)
     uint32_t seed;
     int32_t nBlue;
+    // Global contact-solver workspace (Goal 4: eliminates ~19 KB/thread local stack VRAM in kSlowStepT)
+    PRow*       solverRows;
+    FRow*       solverFr;
+    CCManifold* solverCcm;
+    int32_t     solverStride;
+    // Mode-specific GPU state buffers (NULL when not used by the active mode -> zero VRAM overhead for Soccar)
+    int8_t*  hsTargetTeam;    // [nSims] Heatseeker: -1 neutral, 0 blue goal (-Y), 1 orange goal (+Y)
+    float*   hsSpeed;         // [nSims] Heatseeker: current target speed (uu/s)
+    int16_t* hsCooldown;      // [nSims] Heatseeker: touch/backboard escalation cooldown ticks
+    uint8_t* dsTiles;         // [nSims * 140] Dropshot: tile damage 0/1/2
+    uint8_t* dsBallCharge;    // [nSims] Dropshot: ball charge 0/1/2
+    int8_t*  dsLastTeam;      // [nSims] Dropshot: last touching team (-1/0/1)
+    float*   dsAccumForce;    // [nSims] Dropshot: accumulated hit impulse (uu/s)
+    int16_t* dsCooldown;      // [nSims] Dropshot: bounce/touch cooldown ticks
+    float*   dsPrevBallVz;    // [nSims] Dropshot: ball vel.z from previous tick (BT/s)
+    uint8_t* rmbPowerup;      // [nSims * NC] Rumble: powerup ID 0..11
+    float*   rmbTimer;        // [nSims * NC] Rumble: charge or active timer (s)
+    uint8_t* rmbActive;       // [nSims * NC] Rumble: 0/1 active flag
+    float*   rmbDisruptTimer; // [nSims * NC] Rumble: Disruptor debuff timer on this car (s)
+    int8_t*  rmbSpikeCar;     // [nSims] Rumble: -1 or car index holding ball on spikes
+    float*   rmbSpikeOff;     // [nSims * 3] Rumble: ball local-frame offset on spikes (BT)
+    float*   rmbFreezeTimer;  // [nSims] Rumble: Freezer timer on ball (s)
+    const uint8_t* useItem;   // [nSims * NC] Rumble: caller-owned GPU trigger buffer (0/1)
 };
+
+template <int NC>
+__device__ __forceinline__ void resetModeStateT(const Aux& aux, const SimCfg& cfg, int i)
+{
+    if (cfg.mode == MODE_HEATSEEKER) {
+        if (aux.hsTargetTeam) aux.hsTargetTeam[i] = -1;
+        if (aux.hsSpeed) aux.hsSpeed[i] = 0.f;
+        if (aux.hsCooldown) aux.hsCooldown[i] = 0;
+    } else if (cfg.mode == MODE_DROPSHOT) {
+        if (aux.dsTiles) {
+            uint8_t* t = aux.dsTiles + (size_t)i * DS_NUM_TILES;
+            for (int k = 0; k < DS_NUM_TILES; k++) t[k] = 0;
+        }
+        if (aux.dsBallCharge) aux.dsBallCharge[i] = 0;
+        if (aux.dsLastTeam) aux.dsLastTeam[i] = -1;
+        if (aux.dsAccumForce) aux.dsAccumForce[i] = 0.f;
+        if (aux.dsCooldown) aux.dsCooldown[i] = 0;
+        if (aux.dsPrevBallVz) aux.dsPrevBallVz[i] = 0.f;
+    } else if (cfg.mode == MODE_RUMBLE) {
+        const size_t base = (size_t)i * NC;
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            if (aux.rmbPowerup) aux.rmbPowerup[base + c] = PWR_NONE;
+            if (aux.rmbTimer) aux.rmbTimer[base + c] = RUMBLE_CHARGE_TIME;
+            if (aux.rmbActive) aux.rmbActive[base + c] = 0;
+            if (aux.rmbDisruptTimer) aux.rmbDisruptTimer[base + c] = 0.f;
+        }
+        if (aux.rmbSpikeCar) aux.rmbSpikeCar[i] = -1;
+        if (aux.rmbFreezeTimer) aux.rmbFreezeTimer[i] = 0.f;
+    }
+}
 
 template <int NC> constexpr int PAIRS_T() { return NC * (NC - 1) / 2; }
 __device__ __forceinline__ uint32_t keptStampOf(int tick, int count) { return (uint32_t)tick << 4 | (uint32_t)count; }
@@ -379,11 +441,11 @@ struct StoredHits {
 // group. Returns the cars thread `self` has to process as a bit mask: only itself in most cases, 0 if another thread does it.
 // Reads nothing that this stage writes: positions only change when a car respawns, and then the whole match is one group.
 template <int NC>
-__device__ __forceinline__ unsigned carsToProcess(const uint32_t* __restrict__ g, int i, int nSims, const Aux& aux, const CarConst& K, int self)
+__device__ __forceinline__ unsigned carsToProcess(const uint32_t* __restrict__ g, int i, int nSims, const Aux& aux, const CarConst& K, int self, float ballR = BALL_R_BT)
 {
     if (aux.respawnDue[i]) return self == 0 ? (1u << NC) - 1u : 0u;
     const V3 bp = ldV3(g, 0, i, nSims);
-    const float rb = K.boundingR + BALL_R_BT + 1.5f, rc = 2.f * K.boundingR + 1.5f;
+    const float rb = K.boundingR + ballR + 1.5f, rc = 2.f * K.boundingR + 1.5f;
     V3 pos[NC];
     bool atBall[NC];
     unsigned group[NC];
@@ -410,20 +472,27 @@ __device__ __forceinline__ unsigned carsToProcess(const uint32_t* __restrict__ g
 
 template <int NC>
 __device__ __forceinline__ void preTickCar(const ArenaView& A, uint32_t* __restrict__ g, int nSims, const float* __restrict__ ctlIn,
-                                           const Aux& aux, int bodyId, int i, int c, bool multiCar)
+                                           const Aux& aux, int bodyId, const SimCfg& cfg, int i, int c, bool multiCar)
 {
     CarState car;
     ldCar(car, g, c, i, nSims);
     const CarConst& K = cBodies[bodyId];
-    const Controls ctl = loadCtl(ctlIn, i, c, NC);
+    Controls ctl = loadCtl(ctlIn, i, c, NC);
+    if (cfg.mode == MODE_RUMBLE && aux.rmbDisruptTimer && aux.rmbDisruptTimer[(size_t)i * NC + c] > 0.f) {
+        ctl.throttle = 1.f;
+        ctl.boost = 1;
+        ctl.handbrake = 0;
+        if (car.boost < 5.f) car.boost = 5.f;
+    }
 
     // Lightweight proximity check using ONLY positions before reading full ball/other-car state!
+    const float ballR = cfg.ballR_BT();
     BallState ballLocal;
     BallState* pBall = nullptr;
     {
         const V3 bp = ldV3(g, 0, i, nSims);
         const V3 db = car.pos - bp;
-        const float r = K.boundingR + BALL_R_BT + 1.5f;
+        const float r = K.boundingR + ballR + 1.5f;
         if (dot(db, db) <= r * r) {
             ballLocal.pos = bp;
             ballLocal.vel = ldV3(g, 3, i, nSims);
@@ -468,7 +537,7 @@ __device__ __forceinline__ void preTickCar(const ArenaView& A, uint32_t* __restr
     }
 
     DynWheelOut dynOut;
-    carPreTick<CarPoseLite>(A, car, ctl, K, TICK_DT, pBall, pCars, NC, c, &dynOut);
+    carPreTick<CarPoseLite>(A, car, ctl, K, TICK_DT, pBall, pCars, NC, c, &dynOut, cfg);
 
     // Wheels push the ball or the car they stand on right away: the cars of this group that follow see the new speed, as in
     // the game. Everything that is close enough to be pushed belongs to the group, so no other thread touches it.
@@ -490,7 +559,7 @@ __device__ __forceinline__ void preTickCar(const ArenaView& A, uint32_t* __restr
 template <int NC, bool FREEZE_ON_GOAL>
 __global__ void __launch_bounds__(128)
 kCarPreTickT(ArenaView A, uint32_t* __restrict__ g, int nSims, const float* __restrict__ ctlIn,
-             int32_t* __restrict__ goal, Aux aux, int bodyId, int subTick)
+             int32_t* __restrict__ goal, Aux aux, int bodyId, SimCfg cfg, int subTick)
 {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid == 0) {
@@ -507,7 +576,7 @@ kCarPreTickT(ArenaView A, uint32_t* __restrict__ g, int nSims, const float* __re
     if constexpr (FREEZE_ON_GOAL) {
         if (subTick > 0 && goal[i] != 0) return;
     }
-    unsigned todo = carsToProcess<NC>(g, i, nSims, aux, cBodies[bodyId], self);
+    unsigned todo = carsToProcess<NC>(g, i, nSims, aux, cBodies[bodyId], self, cfg.ballR_BT());
     const bool multiCar = (todo & (todo - 1u)) != 0u;
     if (multiCar) {
         // Save start-of-tick vel0 for all cars in the interaction group before wheel-on-car pushes mutate vel
@@ -517,22 +586,24 @@ kCarPreTickT(ArenaView A, uint32_t* __restrict__ g, int nSims, const float* __re
         }
     }
     for (; todo; todo &= todo - 1u)
-        preTickCar<NC>(A, g, nSims, ctlIn, aux, bodyId, i, __ffs(todo) - 1, multiCar);
+        preTickCar<NC>(A, g, nSims, ctlIn, aux, bodyId, cfg, i, __ffs(todo) - 1, multiCar);
 }
 
 // ---------------------------------------------------------------- Stage 2: Zero-stack fast path + warp compaction
 // Does the match need the full contact solver in this tick? Otherwise nothing touches anything (or only the ball the floor).
 template <int NC>
-__device__ __forceinline__ bool needsContacts(const ArenaView& A, const uint32_t* __restrict__ g, int nSims, const Aux& aux, int bodyId, int i)
+__device__ __forceinline__ bool needsContacts(const ArenaView& A, const uint32_t* __restrict__ g, int nSims, const Aux& aux,
+                                              int bodyId, const SimCfg& cfg, int i)
 {
     const CarConst& K = cBodies[bodyId];
     BallState ball;
-    bool needFull = false;
     ldBall(ball, g, i, nSims);
+    const float ballR = cfg.ballR_BT();
+    const float extraR = fmaxf(0.f, ballR - BALL_R_BT);
     // Check if ball is outside safe octagonal interior (needs arena meshes/walls/goals)
-    needFull = !inBallSafe(A, ball.pos);
+    bool needFull = (extraR == 0.f) ? !inBallSafe(A, ball.pos) : !inBallSafeR(A, ball.pos, extraR);
 
-    const float cbR = K.boundingR + BALL_R_BT + 0.12f;
+    const float cbR = K.boundingR + ballR + 0.12f;
     const float cbR2 = cbR * cbR;
     const float ccR = 2.f * K.boundingR + 0.12f;
     const float ccR2 = ccR * ccR;
@@ -573,16 +644,15 @@ __device__ __forceinline__ bool needsContacts(const ArenaView& A, const uint32_t
     return needFull;
 }
 
-template <int NC>
+template <int NC, bool FREEZE_ON_GOAL>
 __device__ __forceinline__ void stepFree(const ArenaView& A, uint32_t* __restrict__ g, int nSims, const float* __restrict__ ctlIn,
-                                         const Aux& aux, int bodyId, int i)
+                                         int32_t* __restrict__ goal, const Aux& aux, int bodyId, const SimCfg& cfg, int subTick, int i)
 {
     const CarConst& K = cBodies[bodyId];
     BallState ball;
     ldBall(ball, g, i, nSims);
 
     // ---- ZERO-STACK FAST PATH (open-air OR flat-floor ball + 1 scalar CarState reused per car!) ----
-    // Note: ballScored is mathematically impossible here because inBallSafe guarantees |ball.pos.y| < 4800 < 5211 uu!
     PadState pads;
     ldPadsT<NC>(pads, g, i, nSims);
     int tick = ldI(g, TICK_W_T<NC>(), i, nSims);
@@ -590,8 +660,14 @@ __device__ __forceinline__ void stepFree(const ArenaView& A, uint32_t* __restric
     PadTick pt;
     padsPreTick(pads, pt);
 
-    ballTickSafeInterior(ball);
-    ballFinish(ball);
+    const bool frozenBall = (cfg.mode == MODE_RUMBLE && aux.rmbFreezeTimer && aux.rmbFreezeTimer[i] > 0.f);
+    if (frozenBall) {
+        ball.vel = zero3(); ball.ang = zero3(); ball.sleeping = 1;
+    } else {
+        const bool skipFloor = (cfg.mode == MODE_DROPSHOT) && dropshotOverHole(aux.dsTiles + (size_t)i * DS_NUM_TILES, ball.pos);
+        ballTickSafeInterior(ball, cfg, skipFloor);
+        ballFinish(ball, cfg);
+    }
     stBall(ball, g, i, nSims);
 
     float carBoost[NC];
@@ -603,38 +679,63 @@ __device__ __forceinline__ void stepFree(const ArenaView& A, uint32_t* __restric
             car.justRespawned = 0;
         } else {
             ldFT(aux.ft, c, i, nSims, car.totalForce, car.totalTorque);
-            carIntegrateFree(car, K);
+            carIntegrateFree(car, K, cfg);
         }
         const Controls ctl = loadCtl(ctlIn, i, c, NC);
         carPostTick(car, ctl);
-        carFinish(car);
-        padsCheckCar(pads, pt, car, c, K);
+        carFinish(car, cfg);
+        padsCheckCar(pads, pt, car, c, K, cfg.mode);
         carBoost[c] = car.boost;
         respawn |= car.isDemoed && car.demoRespawnTimer <= 2.f * TICK_DT;
         stCar(car, g, c, i, nSims);
     }
 
     // Inline padsPostTick updating ONLY boost word of any car that picked up a pad
-    uint64_t taken = 0;
-    for (int c = NC - 1; c >= 0; c--) {
-        const uint64_t own = pt.cur[c] & ~taken;
-        pads.prevLocked[c] = own;
-        taken |= own;
-    }
-    uint64_t m = taken;
-    while (m) {
-        const int p = lowBit(m);
-        m &= m - 1;
-        if (pads.cooldown[p] == 0.f) {
-            int owner = 0;
-            for (int c = 0; c < NC; c++) if ((pads.prevLocked[c] >> p) & 1ull) owner = c;
-            carBoost[owner] = fminf(carBoost[owner] + (p < 6 ? 100.f : 12.f), 100.f);
-            stF(g, CAR_W0 + owner * CAR_WN + 23, i, nSims, carBoost[owner]);
-            pads.cooldown[p] = p < 6 ? 10.f : 4.f;
+    if (cfg.mode != MODE_DROPSHOT) {
+        uint64_t taken = 0;
+        for (int c = NC - 1; c >= 0; c--) {
+            const uint64_t own = pt.cur[c] & ~taken;
+            pads.prevLocked[c] = own;
+            taken |= own;
+        }
+        uint64_t m = taken;
+        while (m) {
+            const int p = lowBit(m);
+            m &= m - 1;
+            if (pads.cooldown[p] == 0.f) {
+                int owner = 0;
+                for (int c = 0; c < NC; c++) if ((pads.prevLocked[c] >> p) & 1ull) owner = c;
+                carBoost[owner] = fminf(carBoost[owner] + (p < 6 ? 100.f : 12.f), 100.f);
+                stF(g, CAR_W0 + owner * CAR_WN + 23, i, nSims, carBoost[owner]);
+                pads.cooldown[p] = p < 6 ? 10.f : 4.f;
+            }
         }
     }
+    tick++;
+
+    // Extra modes (e.g. Dropshot floor-hole goal inside safe interior) can score during stepFree
+    if (!cfg.isDefaultSoccar) {
+        const int gHit = ballScoredMode(ball, cfg);
+        if (gHit) {
+            if (!goal[i]) goal[i] = gHit;
+            if constexpr (!FREEZE_ON_GOAL) {
+                CarState cars[NC];
+#pragma unroll
+                for (int c = 0; c < NC; c++) ldCar(cars[c], g, c, i, nSims);
+                const unsigned key = hmix(aux.seed, (unsigned)i, (*aux.dCounter) * 31u + (unsigned)subTick);
+                kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, K.spawnZ, aux.nBlue, cfg);
+                forgetContacts<NC>(aux, i, nSims);
+                resetModeStateT<NC>(aux, cfg, i);
+                stBall(ball, g, i, nSims);
+#pragma unroll
+                for (int c = 0; c < NC; c++) stCar(cars[c], g, c, i, nSims);
+                respawn = true;
+            }
+        }
+    }
+
     stPadsT<NC>(pads, g, i, nSims);
-    stI(g, TICK_W_T<NC>(), i, nSims, tick + 1);
+    stI(g, TICK_W_T<NC>(), i, nSims, tick);
     aux.respawnDue[i] = respawn;
 }
 
@@ -656,13 +757,13 @@ __device__ __forceinline__ int appendTo(int32_t* list, int32_t* count, bool mine
 template <int NC, bool FREEZE_ON_GOAL>
 __global__ void __launch_bounds__(128, 4)
 kFastStepT(ArenaView A, uint32_t* __restrict__ g, int nSims, const float* __restrict__ ctlIn,
-           int32_t* __restrict__ goal, Aux aux, int bodyId, int subTick)
+           int32_t* __restrict__ goal, Aux aux, int bodyId, SimCfg cfg, int subTick)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const bool valid = i < nSims;
     bool frozen = false;
     if constexpr (FREEZE_ON_GOAL) frozen = valid && subTick > 0 && goal[i] != 0;
-    const bool needFull = valid && !frozen && needsContacts<NC>(A, g, nSims, aux, bodyId, i);
+    const bool needFull = valid && !frozen && needsContacts<NC>(A, g, nSims, aux, bodyId, cfg, i);
 
     // Warp-aggregated compaction of slow sims into aux.slowList!
     const int at = appendTo(aux.slowList, &aux.slowCount[0], valid && needFull, i);
@@ -679,7 +780,7 @@ kFastStepT(ArenaView A, uint32_t* __restrict__ g, int nSims, const float* __rest
         appendTo(aux.nearList, &aux.slowCount[1], near, at + c * nSims);
     }
 
-    if (valid && !frozen && !needFull) stepFree<NC>(A, g, nSims, ctlIn, aux, bodyId, i);
+    if (valid && !frozen && !needFull) stepFree<NC, FREEZE_ON_GOAL>(A, g, nSims, ctlIn, goal, aux, bodyId, cfg, subTick, i);
 }
 
 // ---------------------------------------------------------------- Stage 3: contacts between car bodies and the arena
@@ -810,7 +911,8 @@ kCarArenaT(ArenaView A, const uint32_t* __restrict__ g, int nSims, Aux aux, int 
 // ---------------------------------------------------------------- Stage 4: Compacted slow Bullet contact solver
 template <int NC, bool FREEZE_ON_GOAL>
 __device__ __forceinline__ void stepContacts(const ArenaView& A, uint32_t* __restrict__ g, int nSims, const float* __restrict__ ctlIn,
-                                             int32_t* __restrict__ goal, const Aux& aux, int bodyId, int subTick, int i, int at)
+                                             int32_t* __restrict__ goal, const Aux& aux, int bodyId, const SimCfg& cfg,
+                                             int subTick, int i, int at, int slot)
 {
     const CarConst& K = cBodies[bodyId];
     BallState ball;
@@ -829,18 +931,35 @@ __device__ __forceinline__ void stepContacts(const ArenaView& A, uint32_t* __res
     PadTick pt;
     padsPreTick(pads, pt);
     StoredHits<NC> hits{aux, (size_t)at, (size_t)nSims, (size_t)nSims * NC, i, tick, {}};
-    physicsStepFullT<NC>(A, ball, cars, NC, K, tick, hits);
+    const bool skipBallFloor = (cfg.mode == MODE_DROPSHOT) && dropshotOverHole(aux.dsTiles + (size_t)i * DS_NUM_TILES, ball.pos);
+    uint8_t powerHitterMask = 0u;
+    bool ballFrozen = false;
+    if (cfg.mode == MODE_RUMBLE) {
+        if (aux.rmbFreezeTimer && aux.rmbFreezeTimer[i] > 0.f) ballFrozen = true;
+        if (aux.rmbPowerup && aux.rmbActive) {
+            const size_t base = (size_t)i * NC;
+#pragma unroll
+            for (int c = 0; c < NC; c++) {
+                if (aux.rmbPowerup[base + c] == PWR_POWER_HITTER && aux.rmbActive[base + c])
+                    powerHitterMask |= (uint8_t)(1u << c);
+            }
+        }
+    }
+    physicsStepFullT<NC>(A, ball, cars, NC, K, tick, hits,
+                         aux.solverRows + slot, aux.solverFr + slot, aux.solverStride,
+                         aux.solverCcm + slot, aux.solverStride,
+                         cfg, skipBallFloor, powerHitterMask, ballFrozen);
 
     int bits = aux.touched[i];
 #pragma unroll
     for (int c = 0; c < NC; c++) {
         const Controls ctl = loadCtl(ctlIn, i, c, NC);
         carPostTick(cars[c], ctl);
-        carFinish(cars[c]);
-        padsCheckCar(pads, pt, cars[c], c, K);
+        carFinish(cars[c], cfg);
+        padsCheckCar(pads, pt, cars[c], c, K, cfg.mode);
     }
-    padsPostTick(pads, pt, cars, NC);
-    ballFinish(ball);
+    if (cfg.mode != MODE_DROPSHOT) padsPostTick(pads, pt, cars, NC);
+    ballFinish(ball, cfg);
     tick++;
 
 #pragma unroll
@@ -848,12 +967,14 @@ __device__ __forceinline__ void stepContacts(const ArenaView& A, uint32_t* __res
         if (cars[c].ballTouchTick == tick - 1) bits |= 1 << c;
     aux.touched[i] = bits;
 
-    if (ballScored(ball)) {
-        if (!goal[i]) goal[i] = ball.pos.y > 0.f ? 1 : 2;
+    const int gHit = ballScoredMode(ball, cfg);
+    if (gHit) {
+        if (!goal[i]) goal[i] = gHit;
         if constexpr (!FREEZE_ON_GOAL) {
             const unsigned key = hmix(aux.seed, (unsigned)i, (*aux.dCounter) * 31u + (unsigned)subTick);
-            kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, K.spawnZ, aux.nBlue);
+            kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, K.spawnZ, aux.nBlue, cfg);
             forgetContacts<NC>(aux, i, nSims);
+            resetModeStateT<NC>(aux, cfg, i);
         }
     }
 
@@ -871,19 +992,413 @@ __device__ __forceinline__ void stepContacts(const ArenaView& A, uint32_t* __res
 template <int NC, bool FREEZE_ON_GOAL>
 __global__ void __launch_bounds__(64, 2)
 kSlowStepT(ArenaView A, uint32_t* __restrict__ g, int nSims, const float* __restrict__ ctlIn,
-           int32_t* __restrict__ goal, Aux aux, int bodyId, int subTick)
+           int32_t* __restrict__ goal, Aux aux, int bodyId, SimCfg cfg, int subTick)
 {
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= *aux.slowCount) return;
-    const int i = aux.slowList[tid];
+    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const int nSlow = *aux.slowCount;
+    for (int tid = slot; tid < nSlow; tid += stride) {
+        const int i = aux.slowList[tid];
+        stepContacts<NC, FREEZE_ON_GOAL>(A, g, nSims, ctlIn, goal, aux, bodyId, cfg, subTick, i, tid, slot);
+    }
+}
 
-    stepContacts<NC, FREEZE_ON_GOAL>(A, g, nSims, ctlIn, goal, aux, bodyId, subTick, i, tid);
+// ---------------------------------------------------------------- Stage 5: Extra-mode post-tick (Heatseeker, Dropshot, Rumble)
+// NEVER launched for Soccar, Hoops, or Snowday (zero overhead on Soccar!).
+template <int NC, bool FREEZE_ON_GOAL>
+__global__ void __launch_bounds__(128)
+kModePostTickT(uint32_t* __restrict__ g, int nSims, int32_t* __restrict__ goal, Aux aux, int bodyId, SimCfg cfg, int subTick)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nSims) return;
+    if constexpr (FREEZE_ON_GOAL) {
+        if (goal[i] != 0) return;
+    }
+    const int tick = ldI(g, TICK_W_T<NC>(), i, nSims);
+    const CarConst& K = cBodies[bodyId];
+
+    // ---- HEATSEEKER ----
+    if (cfg.mode == MODE_HEATSEEKER) {
+        BallState ball;
+        ldBall(ball, g, i, nSims);
+        int cd = (int)aux.hsCooldown[i];
+        if (cd > 0) cd--;
+
+        int touchCar = -1;
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            const int cb = CAR_W0 + c * CAR_WN;
+            if (ldI(g, cb + 37, i, nSims) == tick - 1) { touchCar = c; break; }
+        }
+        int target = (int)aux.hsTargetTeam[i];
+        float spd = aux.hsSpeed[i];
+        if (touchCar >= 0 && cd <= 0) {
+            const int team = (int)(ldU(g, CAR_W0 + touchCar * CAR_WN + 36, i, nSims) & 1u);
+            target = 1 - team; // Blue (0) hits toward Orange (+Y, 1); Orange (1) hits toward Blue (-Y, 0)
+            spd = (spd < HS_INIT_SPEED) ? HS_INIT_SPEED : fminf(spd + HS_SPEED_INC, fminf(HS_MAX_SPEED, cfg.ballMaxSpeed));
+            cd = 18;
+            const float targetY = (target == 1) ? ARENA_EXTENT_Y : -ARENA_EXTENT_Y;
+            const V3 toGoal = safeNormalized(v3(0.f, targetY * UU_TO_BT, HS_GOAL_TARGET_Z * UU_TO_BT) - ball.pos);
+            V3 curDir = isZero(ball.vel) ? toGoal : safeNormalized(ball.vel);
+            V3 launchDir = safeNormalized(curDir * 0.35f + toGoal * 0.65f);
+            launchDir.z = fmaxf(launchDir.z, 0.12f);
+            launchDir = safeNormalized(launchDir);
+            ball.vel = launchDir * (spd * UU_TO_BT);
+            ball.sleeping = 0;
+        } else if (target >= 0 && cd <= 0) {
+            const float xUU = ball.pos.x * BT_TO_UU;
+            const float yUU = ball.pos.y * BT_TO_UU;
+            const float zUU = ball.pos.z * BT_TO_UU;
+            const bool hitBackboard = (target == 1 && yUU > 4950.f && ball.vel.y < -80.f * UU_TO_BT) ||
+                                      (target == 0 && yUU < -4950.f && ball.vel.y > 80.f * UU_TO_BT);
+            const bool outsideGoal = (fabsf(xUU) > 893.f || zUU > 643.f);
+            if (hitBackboard && outsideGoal) {
+                target = 1 - target;
+                spd = fminf(fmaxf(spd, HS_INIT_SPEED) + HS_SPEED_INC, fminf(HS_MAX_SPEED, cfg.ballMaxSpeed));
+                cd = 24;
+            }
+        }
+        if (target >= 0) {
+            const float targetY = (target == 1) ? ARENA_EXTENT_Y : -ARENA_EXTENT_Y;
+            const V3 toGoal = v3(0.f, targetY * UU_TO_BT, HS_GOAL_TARGET_Z * UU_TO_BT) - ball.pos;
+            const V3 dirToGoal = safeNormalized(toGoal);
+            // Counteract gravity partially while homing for authentic curving arc
+            ball.vel.z -= (cfg.gravity * UU_TO_BT * TICK_DT) * 0.55f;
+            const float curSpd = len(ball.vel);
+            const float desSpd = fmaxf(spd, HS_INIT_SPEED) * UU_TO_BT;
+            if (curSpd < 1e-4f) {
+                ball.vel = dirToGoal * desSpd;
+            } else {
+                const V3 curDir = ball.vel * (1.f / curSpd);
+                const float bx = 1.85f * TICK_DT, bz = 1.35f * TICK_DT;
+                const V3 newDir = safeNormalized(v3(
+                    curDir.x + (dirToGoal.x - curDir.x) * bx,
+                    curDir.y + (dirToGoal.y - curDir.y) * bx,
+                    curDir.z + (dirToGoal.z - curDir.z) * bz));
+                const float newSpd = curSpd + (desSpd - curSpd) * (3.5f * TICK_DT);
+                ball.vel = newDir * newSpd;
+            }
+            ball.sleeping = 0;
+            ballFinish(ball, cfg);
+            stBall(ball, g, i, nSims);
+        }
+        aux.hsTargetTeam[i] = (int8_t)target;
+        aux.hsSpeed[i] = spd;
+        aux.hsCooldown[i] = (int16_t)cd;
+        return;
+    }
+
+    // ---- DROPSHOT ----
+    if (cfg.mode == MODE_DROPSHOT) {
+        BallState ball;
+        ldBall(ball, g, i, nSims);
+        int cd = (int)aux.dsCooldown[i];
+        if (cd > 0) cd--;
+
+        // Check car touches for ball charging
+        int touchCar = -1;
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            const int cb = CAR_W0 + c * CAR_WN;
+            if (ldI(g, cb + 37, i, nSims) == tick - 1) { touchCar = c; break; }
+        }
+        if (touchCar >= 0) {
+            const int cb = CAR_W0 + touchCar * CAR_WN;
+            const int team = (int)(ldU(g, cb + 36, i, nSims) & 1u);
+            aux.dsLastTeam[i] = (int8_t)team;
+            if (cd <= 0) {
+                const V3 cv = ldV3(g, cb + 3, i, nSims);
+                const float relSpd = len((ball.vel - cv) * BT_TO_UU);
+                const float acc = aux.dsAccumForce[i] + fmaxf(relSpd, 1300.f);
+                aux.dsAccumForce[i] = acc;
+                aux.dsBallCharge[i] = (acc >= DS_CHARGE_THRESH_2) ? 2 : ((acc >= DS_CHARGE_THRESH_1) ? 1 : 0);
+                cd = 10;
+            }
+        }
+
+        // Check floor bounce impact on opponent half to damage tiles
+        const float zUU = ball.pos.z * BT_TO_UU;
+        const float prevVz = aux.dsPrevBallVz[i];
+        const int lastTeam = (int)aux.dsLastTeam[i];
+        if (lastTeam >= 0 && cd <= 0 && prevVz < -160.f * UU_TO_BT && ball.vel.z >= -60.f * UU_TO_BT &&
+            zUU <= cfg.ballRadius + 24.f && zUU >= -10.f) {
+            const int tIdx = dropshotFindTile(ball.pos.x * BT_TO_UU, ball.pos.y * BT_TO_UU);
+            if (tIdx >= 0) {
+                const int tileTeam = (tIdx >= DS_SIDE_TILES) ? 1 : 0;
+                uint8_t* tiles = aux.dsTiles + (size_t)i * DS_NUM_TILES;
+                if (tileTeam != lastTeam && tiles[tIdx] < 2) {
+                    dropshotDamageTiles(tiles, tIdx, (int)aux.dsBallCharge[i]);
+                    aux.dsBallCharge[i] = 0;
+                    aux.dsAccumForce[i] = 0.f;
+                    cd = 18;
+                }
+            }
+        }
+        aux.dsPrevBallVz[i] = ball.vel.z;
+        aux.dsCooldown[i] = (int16_t)cd;
+        return;
+    }
+
+    // ---- RUMBLE (all 11 powerups) ----
+    if (cfg.mode == MODE_RUMBLE) {
+        BallState ball;
+        ldBall(ball, g, i, nSims);
+        CarState cars[NC];
+        bool anyTouch = false;
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            ldCar(cars[c], g, c, i, nSims);
+            if (cars[c].ballTouchTick == tick - 1) anyTouch = true;
+        }
+        const size_t base = (size_t)i * NC;
+        bool ballDirty = false;
+        bool carsDirty = false;
+
+        // Freezer timer: shatters immediately on any car touch
+        float freezeT = aux.rmbFreezeTimer[i];
+        if (freezeT > 0.f) {
+            if (anyTouch) {
+                freezeT = 0.f;
+            } else {
+                freezeT = fmaxf(0.f, freezeT - TICK_DT);
+                ball.vel = zero3(); ball.ang = zero3(); ball.sleeping = 1;
+                ballDirty = true;
+            }
+        }
+
+        // Decrement Disruptor debuffs
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            float dtR = aux.rmbDisruptTimer[base + c];
+            if (dtR > 0.f) aux.rmbDisruptTimer[base + c] = fmaxf(0.f, dtR - TICK_DT);
+        }
+
+        int8_t spikeCar = aux.rmbSpikeCar[i];
+        if (spikeCar >= 0 && spikeCar < NC && cars[spikeCar].isDemoed) spikeCar = -1;
+
+        auto findClosestOpp = [&](int self) -> int {
+            int best = -1;
+            float bestD2 = 1e18f;
+            for (int o = 0; o < NC; o++) {
+                if (o == self || cars[o].team == cars[self].team || cars[o].isDemoed) continue;
+                const float d2 = len2(cars[o].pos - cars[self].pos);
+                if (d2 < bestD2) { bestD2 = d2; best = o; }
+            }
+            return best;
+        };
+
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            uint8_t pwr = aux.rmbPowerup[base + c];
+            float tmr = aux.rmbTimer[base + c];
+            uint8_t act = aux.rmbActive[base + c];
+
+            if (cars[c].isDemoed) {
+                if (act && pwr == PWR_SPIKES && spikeCar == c) spikeCar = -1;
+                if (act) { pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME; }
+                aux.rmbPowerup[base + c] = pwr; aux.rmbTimer[base + c] = tmr; aux.rmbActive[base + c] = act;
+                continue;
+            }
+
+            if (pwr == PWR_NONE) {
+                tmr -= TICK_DT;
+                if (tmr <= 0.f) {
+                    const unsigned h = hmix(aux.seed ^ (unsigned)tick, (unsigned)i, (unsigned)c * 37u + (*aux.dCounter) * 13u + 1u);
+                    pwr = (uint8_t)((h % (unsigned)N_POWERUPS) + 1u);
+                    tmr = 0.f;
+                    act = 0;
+                }
+            } else if (!act) {
+                const bool trigger = (aux.useItem != nullptr) && (aux.useItem[base + c] != 0);
+                if (trigger) {
+                    if (pwr == PWR_HAYMAKER) {
+                        V3 dir = safeNormalized(ball.pos - cars[c].pos);
+                        dir.z = fmaxf(dir.z, 0.15f);
+                        ball.vel += safeNormalized(dir) * (2200.f * UU_TO_BT);
+                        ball.sleeping = 0;
+                        freezeT = 0.f;
+                        spikeCar = -1;
+                        ballDirty = true;
+                        pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
+                    } else if (pwr == PWR_BOOT) {
+                        const int opp = findClosestOpp(c);
+                        if (opp >= 0) {
+                            V3 dir = safeNormalized(cars[opp].pos - cars[c].pos);
+                            dir.z += 0.5f;
+                            cars[opp].vel += safeNormalized(dir) * (1800.f * UU_TO_BT);
+                            cars[opp].ang += v3(3.f, -2.5f, 2.f);
+                            cars[opp].onGround = 0;
+                            carsDirty = true;
+                            pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
+                        }
+                    } else if (pwr == PWR_SWAPPER) {
+                        const int opp = findClosestOpp(c);
+                        if (opp >= 0) {
+                            const V3 tp = cars[c].pos, tv = cars[c].vel, ta = cars[c].ang;
+                            const M3 tr = cars[c].rot;
+                            cars[c].pos = cars[opp].pos; cars[c].vel = cars[opp].vel; cars[c].ang = cars[opp].ang; cars[c].rot = cars[opp].rot;
+                            cars[opp].pos = tp; cars[opp].vel = tv; cars[opp].ang = ta; cars[opp].rot = tr;
+                            forgetContacts<NC>(aux, i, nSims);
+                            carsDirty = true;
+                            pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
+                        }
+                    } else if (pwr == PWR_DISRUPTOR) {
+                        const int opp = findClosestOpp(c);
+                        if (opp >= 0) {
+                            aux.rmbDisruptTimer[base + opp] = rumbleDuration(PWR_DISRUPTOR);
+                            act = 1;
+                            tmr = rumbleDuration(PWR_DISRUPTOR);
+                        }
+                    } else if (pwr == PWR_FREEZER) {
+                        freezeT = rumbleDuration(PWR_FREEZER);
+                        ball.vel = zero3(); ball.ang = zero3(); ball.sleeping = 1;
+                        spikeCar = -1;
+                        ballDirty = true;
+                        act = 1;
+                        tmr = rumbleDuration(PWR_FREEZER);
+                    } else {
+                        act = 1;
+                        tmr = rumbleDuration(pwr);
+                    }
+                }
+            } else {
+                tmr -= TICK_DT;
+                if (pwr == PWR_SPIKES) {
+                    const float attachR = K.boundingR + cfg.ballR_BT() + 45.f * UU_TO_BT;
+                    if (spikeCar == c) {
+                        const V3 locOff = v3(aux.rmbSpikeOff[(size_t)i * 3 + 0],
+                                             aux.rmbSpikeOff[(size_t)i * 3 + 1],
+                                             aux.rmbSpikeOff[(size_t)i * 3 + 2]);
+                        const V3 wOff = mul(cars[c].rot, locOff);
+                        ball.pos = cars[c].pos + wOff;
+                        ball.vel = cars[c].vel + cross(cars[c].ang, wOff);
+                        ball.sleeping = 0;
+                        freezeT = 0.f;
+                        ballDirty = true;
+                    } else if (spikeCar < 0) {
+                        const V3 d = ball.pos - cars[c].pos;
+                        const float dist = len(d);
+                        if (dist <= attachR) {
+                            spikeCar = (int8_t)c;
+                            V3 locOff = mulT(cars[c].rot, d);
+                            const float minOff = K.halfExt.x + cfg.ballR_BT() * 0.7f;
+                            if (len(locOff) < 1e-3f) locOff = v3(minOff, 0.f, 0.f);
+                            aux.rmbSpikeOff[(size_t)i * 3 + 0] = locOff.x;
+                            aux.rmbSpikeOff[(size_t)i * 3 + 1] = locOff.y;
+                            aux.rmbSpikeOff[(size_t)i * 3 + 2] = locOff.z;
+                            ball.vel = cars[c].vel;
+                            ball.sleeping = 0;
+                            freezeT = 0.f;
+                            ballDirty = true;
+                        }
+                    }
+                } else if (pwr == PWR_PLUNGER) {
+                    const V3 d = cars[c].pos - ball.pos;
+                    const float dist = len(d);
+                    if (dist > 1e-3f && dist < 3500.f * UU_TO_BT) {
+                        ball.vel += (d * (1.f / dist)) * (4200.f * UU_TO_BT * TICK_DT);
+                        ball.sleeping = 0; freezeT = 0.f; ballDirty = true;
+                    }
+                } else if (pwr == PWR_MAGNET) {
+                    const V3 d = cars[c].pos - ball.pos;
+                    const float dist = len(d);
+                    if (dist > 1e-3f && dist < 1800.f * UU_TO_BT) {
+                        const float str = 3000.f * (1.f - 0.35f * (dist / (1800.f * UU_TO_BT)));
+                        ball.vel += (d * (1.f / dist)) * (str * UU_TO_BT * TICK_DT);
+                        ball.sleeping = 0; freezeT = 0.f; ballDirty = true;
+                    }
+                } else if (pwr == PWR_GRAPPLE) {
+                    const V3 d = ball.pos - cars[c].pos;
+                    const float dist = len(d);
+                    if (dist < K.boundingR + cfg.ballR_BT() + 35.f * UU_TO_BT) {
+                        tmr = 0.f;
+                    } else if (dist > 1e-3f) {
+                        const V3 targetV = (d * (1.f / dist)) * (2000.f * UU_TO_BT);
+                        cars[c].vel = cars[c].vel + (targetV - cars[c].vel) * fminf(12.f * TICK_DT, 1.f);
+                        carsDirty = true;
+                    }
+                } else if (pwr == PWR_TORNADO) {
+                    const float radBT = 1400.f * UU_TO_BT;
+                    const V3 upAxis = col2(cars[c].rot);
+                    // Vortex on ball
+                    {
+                        const V3 off = ball.pos - cars[c].pos;
+                        const float dist = len(off);
+                        if (dist > 1e-3f && dist < radBT) {
+                            const V3 inward = (-off) * (1.f / dist);
+                            const V3 tang = safeNormalized(cross(upAxis, off));
+                            ball.vel += (inward * 1400.f + tang * 2200.f + v3(0.f, 0.f, 1600.f)) * (UU_TO_BT * TICK_DT);
+                            ball.ang += upAxis * (6.f * TICK_DT);
+                            ball.sleeping = 0; freezeT = 0.f; ballDirty = true;
+                        }
+                    }
+                    // Vortex on opposing cars
+                    for (int o = 0; o < NC; o++) {
+                        if (o == c || cars[o].team == cars[c].team || cars[o].isDemoed) continue;
+                        const V3 off = cars[o].pos - cars[c].pos;
+                        const float dist = len(off);
+                        if (dist > 1e-3f && dist < radBT) {
+                            const V3 inward = (-off) * (1.f / dist);
+                            const V3 tang = safeNormalized(cross(upAxis, off));
+                            cars[o].vel += (inward * 1100.f + tang * 1800.f + v3(0.f, 0.f, 1400.f)) * (UU_TO_BT * TICK_DT);
+                            cars[o].ang += v3(2.f, 2.f, 4.f) * TICK_DT;
+                            carsDirty = true;
+                        }
+                    }
+                } else if (pwr == PWR_FREEZER) {
+                    if (freezeT <= 0.f) tmr = 0.f;
+                }
+                if (tmr <= 0.f) {
+                    if (pwr == PWR_SPIKES && spikeCar == c) spikeCar = -1;
+                    pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
+                }
+            }
+
+            aux.rmbPowerup[base + c] = pwr;
+            aux.rmbTimer[base + c] = tmr;
+            aux.rmbActive[base + c] = act;
+        }
+
+        aux.rmbSpikeCar[i] = spikeCar;
+        aux.rmbFreezeTimer[i] = freezeT;
+
+        if (ballDirty) {
+            ballFinish(ball, cfg);
+            stBall(ball, g, i, nSims);
+        }
+        if (carsDirty) {
+#pragma unroll
+            for (int c = 0; c < NC; c++) {
+                carFinish(cars[c], cfg);
+                stCar(cars[c], g, c, i, nSims);
+            }
+        }
+        const int gHit = ballScoredMode(ball, cfg);
+        if (gHit) {
+            if (!goal[i]) goal[i] = gHit;
+            if constexpr (!FREEZE_ON_GOAL) {
+                PadState pads;
+                ldPadsT<NC>(pads, g, i, nSims);
+                int tk = tick;
+                const unsigned key = hmix(aux.seed, (unsigned)i, (*aux.dCounter) * 31u + (unsigned)subTick);
+                kickoffKeepBroadphaseT<NC>(ball, cars, pads, tk, key, K.spawnZ, aux.nBlue, cfg);
+                forgetContacts<NC>(aux, i, nSims);
+                resetModeStateT<NC>(aux, cfg, i);
+                stBall(ball, g, i, nSims);
+#pragma unroll
+                for (int c = 0; c < NC; c++) stCar(cars[c], g, c, i, nSims);
+                stPadsT<NC>(pads, g, i, nSims);
+                stI(g, TICK_W_T<NC>(), i, nSims, tk);
+                aux.respawnDue[i] = 1;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Reset / Export / SetState (zero-stack!)
 template <int NC>
 __global__ void kResetT(uint32_t* __restrict__ g, int nSims, const uint8_t* __restrict__ mask,
-                        Aux aux, unsigned counter, int fresh, int bodyId)
+                        Aux aux, unsigned counter, int fresh, int bodyId, SimCfg cfg)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nSims) return;
@@ -895,12 +1410,12 @@ __global__ void kResetT(uint32_t* __restrict__ g, int nSims, const uint8_t* __re
     PadState pads;
     int tick = 0;
     if (fresh) {
-        kickoffT<NC>(ball, cars, pads, tick, key, spawnZ, aux.nBlue);
+        kickoffT<NC>(ball, cars, pads, tick, key, spawnZ, aux.nBlue, cfg);
     } else {
         ldBall(ball, g, i, nSims);
         for (int c = 0; c < NC; c++) ldCar(cars[c], g, c, i, nSims);
         tick = ldI(g, TICK_W_T<NC>(), i, nSims);
-        kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, spawnZ, aux.nBlue);
+        kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, spawnZ, aux.nBlue, cfg);
     }
     stBall(ball, g, i, nSims);
     for (int c = 0; c < NC; c++) stCar(cars[c], g, c, i, nSims);
@@ -908,6 +1423,7 @@ __global__ void kResetT(uint32_t* __restrict__ g, int nSims, const uint8_t* __re
     stI(g, TICK_W_T<NC>(), i, nSims, tick);
     aux.touched[i] = 0;
     forgetContacts<NC>(aux, i, nSims);
+    resetModeStateT<NC>(aux, cfg, i);
     aux.respawnDue[i] = 1;
     aux.noTouchTicks[i] = 0;
     aux.epTicks[i] = 0;
@@ -1068,7 +1584,7 @@ __global__ void kExportExtT(const uint32_t* __restrict__ g, int nSims, const Aux
 // ---------------------------------------------------------------- Transition: final state, episode end, reset, new state
 template <int NC>
 __global__ void __launch_bounds__(128)
-kFinishTransitionT(uint32_t* g, int nSims, int tickSkip, int maxTicks, int noTouchTicks, int bodyId,
+kFinishTransitionT(uint32_t* g, int nSims, int tickSkip, int maxTicks, int noTouchTicks, int bodyId, SimCfg cfg,
                    const int32_t* __restrict__ goal, Aux aux, uint8_t* __restrict__ done,
                    float* finalOut, float* stateOut)
 {
@@ -1097,7 +1613,7 @@ kFinishTransitionT(uint32_t* g, int nSims, int tickSkip, int maxTicks, int noTou
     for (int c = 0; c < NC; c++) ldCar(cars[c], g, c, i, nSims);
     int tick = ldI(g, TICK_W_T<NC>(), i, nSims);
     const unsigned key = hmix(aux.seed, (unsigned)i, (*aux.dCounter) * 31u + 7u);
-    kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, cBodies[bodyId].spawnZ, aux.nBlue);
+    kickoffKeepBroadphaseT<NC>(ball, cars, pads, tick, key, cBodies[bodyId].spawnZ, aux.nBlue, cfg);
     stBall(ball, g, i, nSims);
 #pragma unroll
     for (int c = 0; c < NC; c++) stCar(cars[c], g, c, i, nSims);
@@ -1105,6 +1621,7 @@ kFinishTransitionT(uint32_t* g, int nSims, int tickSkip, int maxTicks, int noTou
     stI(g, TICK_W_T<NC>(), i, nSims, tick);
     aux.touched[i] = 0;
     forgetContacts<NC>(aux, i, nSims);
+    resetModeStateT<NC>(aux, cfg, i);
     aux.respawnDue[i] = 1;
     aux.noTouchTicks[i] = 0;
     aux.epTicks[i] = 0;
@@ -1114,7 +1631,7 @@ kFinishTransitionT(uint32_t* g, int nSims, int tickSkip, int maxTicks, int noTou
 // Direct-from-SoA ball prediction: only computes arenas with dirtyMask == NULL || dirtyMask[i] != 0.
 __global__ void __launch_bounds__(64)
 kPredictBallLive(ArenaView A, const uint32_t* __restrict__ g, int nSims, const uint8_t* __restrict__ dirtyMask,
-                 float* __restrict__ out, int nSteps, int tickSkip)
+                 float* __restrict__ out, int nSteps, int tickSkip, SimCfg cfg)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nSims) return;
@@ -1124,12 +1641,12 @@ kPredictBallLive(ArenaView A, const uint32_t* __restrict__ g, int nSims, const u
     b.vel = ldV3(g, 3, i, nSims);
     b.ang = ldV3(g, 6, i, nSims);
     float* row = out + (size_t)i * (size_t)nSteps * 6;
-    bool scored = ballScored(b);
+    bool scored = ballScoredMode(b, cfg) != 0;
     for (int step = 0; step < nSteps; step++) {
         for (int t = 0; t < tickSkip && !scored; t++) {
-            ballTickAlone(A, b);
-            ballFinish(b);
-            scored = ballScored(b);
+            ballTickAlone(A, b, cfg);
+            ballFinish(b, cfg);
+            scored = ballScoredMode(b, cfg) != 0;
         }
         row[0] = b.pos.x * BT_TO_UU; row[1] = b.pos.y * BT_TO_UU; row[2] = b.pos.z * BT_TO_UU;
         row[3] = b.vel.x * BT_TO_UU; row[4] = b.vel.y * BT_TO_UU; row[5] = b.vel.z * BT_TO_UU;
@@ -1140,7 +1657,7 @@ kPredictBallLive(ArenaView A, const uint32_t* __restrict__ g, int nSims, const u
 // ---------------------------------------------------------------- Ball prediction (no cars, live state untouched)
 __global__ void __launch_bounds__(64)
 kPredictBall(ArenaView A, int nSims, int stateW, const float* __restrict__ stateIn, float* __restrict__ out,
-             int nSteps, int tickSkip)
+             int nSteps, int tickSkip, SimCfg cfg)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nSims) return;
@@ -1151,18 +1668,90 @@ kPredictBall(ArenaView A, int nSims, int stateW, const float* __restrict__ state
     b.ang = v3(st[6], st[7], st[8]);
     float* row = out + (size_t)i * (size_t)(nSteps + 1) * 9;
     for (int j = 0; j < 9; j++) row[j] = st[j];
-    bool scored = ballScored(b);
+    bool scored = ballScoredMode(b, cfg) != 0;
     for (int step = 1; step <= nSteps; step++) {
         for (int t = 0; t < tickSkip && !scored; t++) {
-            ballTickAlone(A, b);
-            ballFinish(b);
-            scored = ballScored(b);
+            ballTickAlone(A, b, cfg);
+            ballFinish(b, cfg);
+            scored = ballScoredMode(b, cfg) != 0;
         }
         row += 9;
         row[0] = b.pos.x * BT_TO_UU; row[1] = b.pos.y * BT_TO_UU; row[2] = b.pos.z * BT_TO_UU;
         row[3] = b.vel.x * BT_TO_UU; row[4] = b.vel.y * BT_TO_UU; row[5] = b.vel.z * BT_TO_UU;
         row[6] = b.ang.x;            row[7] = b.ang.y;            row[8] = b.ang.z;
     }
+}
+
+// ---------------------------------------------------------------- Mode-state export & set kernels
+__global__ void kExportModeState(int nSims, int nCars, Aux aux, SimCfg cfg,
+                                 uint8_t* __restrict__ tilesOut, int32_t* __restrict__ ballChargeOut,
+                                 int32_t* __restrict__ targetTeamOut, int32_t* __restrict__ powerupOut,
+                                 float* __restrict__ powerupTimerOut, uint8_t* __restrict__ powerupActiveOut)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nSims) return;
+    if (tilesOut && aux.dsTiles) {
+        const uint8_t* src = aux.dsTiles + (size_t)i * DS_NUM_TILES;
+        uint8_t* dst = tilesOut + (size_t)i * DS_NUM_TILES;
+        for (int k = 0; k < DS_NUM_TILES; k++) dst[k] = src[k];
+    }
+    if (ballChargeOut) {
+        ballChargeOut[i] = aux.dsBallCharge ? (int32_t)aux.dsBallCharge[i] : 0;
+    }
+    if (targetTeamOut) {
+        targetTeamOut[i] = aux.hsTargetTeam ? (int32_t)aux.hsTargetTeam[i] : -1;
+    }
+    if (powerupOut || powerupTimerOut || powerupActiveOut) {
+        const size_t base = (size_t)i * (size_t)nCars;
+        for (int c = 0; c < nCars; c++) {
+            if (powerupOut) powerupOut[base + c] = aux.rmbPowerup ? (int32_t)aux.rmbPowerup[base + c] : 0;
+            if (powerupTimerOut) powerupTimerOut[base + c] = aux.rmbTimer ? aux.rmbTimer[base + c] : 0.f;
+            if (powerupActiveOut) powerupActiveOut[base + c] = aux.rmbActive ? aux.rmbActive[base + c] : 0;
+        }
+    }
+}
+
+__global__ void kSetDropshotState(int nSims, Aux aux, const uint8_t* __restrict__ tilesIn,
+                                  const int32_t* __restrict__ ballChargeIn, const int32_t* __restrict__ lastTeamIn,
+                                  const uint8_t* __restrict__ mask)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nSims) return;
+    if (mask && !mask[i]) return;
+    if (tilesIn && aux.dsTiles) {
+        const uint8_t* src = tilesIn + (size_t)i * DS_NUM_TILES;
+        uint8_t* dst = aux.dsTiles + (size_t)i * DS_NUM_TILES;
+        for (int k = 0; k < DS_NUM_TILES; k++) dst[k] = src[k] > 2 ? 2 : src[k];
+    }
+    if (ballChargeIn && aux.dsBallCharge) {
+        const int ch = ballChargeIn[i];
+        aux.dsBallCharge[i] = (uint8_t)(ch < 0 ? 0 : (ch > 2 ? 2 : ch));
+        aux.dsAccumForce[i] = (ch >= 2) ? DS_CHARGE_THRESH_2 : ((ch == 1) ? DS_CHARGE_THRESH_1 : 0.f);
+    }
+    if (lastTeamIn && aux.dsLastTeam) {
+        aux.dsLastTeam[i] = (int8_t)lastTeamIn[i];
+    }
+}
+
+__global__ void kSetRumbleState(int nSims, int nCars, Aux aux, const int32_t* __restrict__ powerupIn,
+                                const float* __restrict__ timerIn, const uint8_t* __restrict__ activeIn,
+                                const uint8_t* __restrict__ mask)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nSims) return;
+    if (mask && !mask[i]) return;
+    const size_t base = (size_t)i * (size_t)nCars;
+    for (int c = 0; c < nCars; c++) {
+        if (powerupIn && aux.rmbPowerup) {
+            const int p = powerupIn[base + c];
+            aux.rmbPowerup[base + c] = (uint8_t)(p < 0 ? 0 : (p > N_POWERUPS ? N_POWERUPS : p));
+        }
+        if (timerIn && aux.rmbTimer) aux.rmbTimer[base + c] = fmaxf(timerIn[base + c], 0.f);
+        if (activeIn && aux.rmbActive) aux.rmbActive[base + c] = activeIn[base + c] ? 1 : 0;
+        if (aux.rmbDisruptTimer) aux.rmbDisruptTimer[base + c] = 0.f;
+    }
+    if (aux.rmbSpikeCar) aux.rmbSpikeCar[i] = -1;
+    if (aux.rmbFreezeTimer) aux.rmbFreezeTimer[i] = 0.f;
 }
 
 template <int NC>
@@ -1328,12 +1917,32 @@ struct Env {
     Arena* arena;
     int nSims, nCars, tickSkip;
     int bodyId = BODY_OCTANE;
+    int maxSlowBlocks = 1;
+    SimCfg cfg = simCfgDefaultSoccar();
     unsigned counter = 0;
     uint32_t* state = nullptr;
     Aux aux{};
     // Cached CUDA graphs for zero-overhead multi-tick step launches
     StepGraph stepGraph, transitionGraph, stepLatencyGraph, transitionLatencyGraph, stepLatencyFreezeGraph;
 };
+
+static SimCfg cfgFromMutators(int mode, const EsimMutators* m)
+{
+    SimCfg c = simCfgForMode(mode);
+    if (m) {
+        c.gravity         = m->gravity;
+        c.ballRadius      = m->ball_radius;
+        c.ballRestitution = m->ball_restitution;
+        c.ballMaxSpeed    = m->ball_max_speed;
+        c.boostStrength   = m->boost_strength;
+        c.boostRecharge   = m->boost_recharge;
+        c.infiniteBoost   = m->infinite_boost ? 1 : 0;
+        c.demoMode        = m->demo_mode;
+        c.carMaxSpeed     = m->car_max_speed;
+    }
+    simCfgFinalize(c);
+    return c;
+}
 
 static void invalidateGraphs(Env* e) {
     e->stepGraph.clear();
@@ -1343,24 +1952,31 @@ static void invalidateGraphs(Env* e) {
     e->stepLatencyFreezeGraph.clear();
 }
 
+static bool needsModePostTick(const SimCfg& cfg) {
+    return cfg.mode == MODE_HEATSEEKER || cfg.mode == MODE_DROPSHOT || cfg.mode == MODE_RUMBLE;
+}
+
 template <int NC, bool TRANSITION>
 static void enqueueStepT(Env* e, const StepArgs& a, cudaStream_t s) {
     const int n = e->nSims;
     const int bsCar = 128, nbCar = (n * NC + bsCar - 1) / bsCar;
     const int bsFast = 128, nbFast = (n + bsFast - 1) / bsFast;
-    const int bsSlow = 64, nbSlow = (n + bsSlow - 1) / bsSlow, nbNear = (n * NC + bsSlow - 1) / bsSlow;
+    const int bsSlow = 64, nbSlow = e->maxSlowBlocks, nbNear = (n * NC + bsSlow - 1) / bsSlow;
     const int nbTri = std::min((e->aux.triRoom + bsSlow - 1) / bsSlow, 512);     // fills any GPU, every thread takes several if needed
+    const bool modePost = needsModePostTick(e->cfg);
     for (int t = 0; t < e->tickSkip; t++) {
         const float* cPtr = (t < a.latency && a.prevCtl != nullptr) ? a.prevCtl : a.ctl;
-        kCarPreTickT<NC, TRANSITION><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
-        kFastStepT<NC, TRANSITION><<<nbFast, bsFast, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
+        kCarPreTickT<NC, TRANSITION><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, e->cfg, t);
+        kFastStepT<NC, TRANSITION><<<nbFast, bsFast, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, e->cfg, t);
         kCarTrisT<NC><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
         kTriGjkT<NC><<<nbTri, bsSlow, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
         kCarArenaT<NC><<<nbNear, bsSlow, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
-        kSlowStepT<NC, TRANSITION><<<nbSlow, bsSlow, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
+        kSlowStepT<NC, TRANSITION><<<nbSlow, bsSlow, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, e->cfg, t);
+        if (modePost)
+            kModePostTickT<NC, TRANSITION><<<nbFast, bsFast, 0, s>>>(e->state, n, a.goal, e->aux, e->bodyId, e->cfg, t);
     }
     if constexpr (TRANSITION)
-        kFinishTransitionT<NC><<<nbFast, bsFast, 0, s>>>(e->state, n, e->tickSkip, a.maxTicks, a.noTouchTicks, e->bodyId,
+        kFinishTransitionT<NC><<<nbFast, bsFast, 0, s>>>(e->state, n, e->tickSkip, a.maxTicks, a.noTouchTicks, e->bodyId, e->cfg,
                                                          a.goal, e->aux, a.done, a.finalOut, a.stateOut);
 }
 
@@ -1369,16 +1985,19 @@ static void enqueueStepFreezeExtT(Env* e, const StepArgs& a, cudaStream_t s) {
     const int n = e->nSims;
     const int bsCar = 128, nbCar = (n * NC + bsCar - 1) / bsCar;
     const int bsFast = 128, nbFast = (n + bsFast - 1) / bsFast;
-    const int bsSlow = 64, nbSlow = (n + bsSlow - 1) / bsSlow, nbNear = (n * NC + bsSlow - 1) / bsSlow;
+    const int bsSlow = 64, nbSlow = e->maxSlowBlocks, nbNear = (n * NC + bsSlow - 1) / bsSlow;
     const int nbTri = std::min((e->aux.triRoom + bsSlow - 1) / bsSlow, 512);
+    const bool modePost = needsModePostTick(e->cfg);
     for (int t = 0; t < e->tickSkip; t++) {
         const float* cPtr = (t < a.latency && a.prevCtl != nullptr) ? a.prevCtl : a.ctl;
-        kCarPreTickT<NC, true><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
-        kFastStepT<NC, true><<<nbFast, bsFast, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
+        kCarPreTickT<NC, true><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, e->cfg, t);
+        kFastStepT<NC, true><<<nbFast, bsFast, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, e->cfg, t);
         kCarTrisT<NC><<<nbCar, bsCar, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
         kTriGjkT<NC><<<nbTri, bsSlow, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
         kCarArenaT<NC><<<nbNear, bsSlow, 0, s>>>(e->arena->dv, e->state, n, e->aux, e->bodyId);
-        kSlowStepT<NC, true><<<nbSlow, bsSlow, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, t);
+        kSlowStepT<NC, true><<<nbSlow, bsSlow, 0, s>>>(e->arena->dv, e->state, n, cPtr, a.goal, e->aux, e->bodyId, e->cfg, t);
+        if (modePost)
+            kModePostTickT<NC, true><<<nbFast, bsFast, 0, s>>>(e->state, n, a.goal, e->aux, e->bodyId, e->cfg, t);
     }
     if (a.extOut != nullptr)
         kExportExtT<NC><<<nbFast, bsFast, 0, s>>>(e->state, n, e->aux, a.extOut);
@@ -1414,10 +2033,8 @@ template <class T> static T* upload(const std::vector<T>& v, std::vector<void*>&
     return d;
 }
 
-ESIM_API void* esim_arena_load(const char* meshDir)
+static void* uploadArenaHost(const ArenaHost& ah)
 {
-    ArenaHost ah;
-    if (!ah.load(meshDir)) { g_err = std::string("could not load collision meshes from ") + meshDir; return nullptr; }
     Arena* a = new Arena;
     ArenaView dv = ah.view();
     auto& al = a->allocs;
@@ -1441,6 +2058,24 @@ ESIM_API void* esim_arena_load(const char* meshDir)
     return a;
 }
 
+ESIM_API void* esim_arena_load(const char* meshDir)
+{
+    ArenaHost ah;
+    if (!ah.load(meshDir)) { g_err = std::string("could not load collision meshes from ") + meshDir; return nullptr; }
+    return uploadArenaHost(ah);
+}
+
+ESIM_API void* esim_arena_load_mode(const char* meshDir, int mode)
+{
+    if (mode < 0 || mode >= N_MODES) { g_err = "invalid mode id (must be 0..5)"; return nullptr; }
+    ArenaHost ah;
+    if (!ah.loadMode(meshDir ? meshDir : "", mode)) {
+        g_err = std::string("could not load/generate arena for mode ") + std::to_string(mode);
+        return nullptr;
+    }
+    return uploadArenaHost(ah);
+}
+
 ESIM_API void esim_arena_free(void* arena)
 {
     Arena* a = (Arena*)arena;
@@ -1451,9 +2086,11 @@ ESIM_API void esim_arena_free(void* arena)
 
 ESIM_API int esim_state_width(int nCars) { return ESIM_BALL_W + nCars * ESIM_CAR_W + ESIM_PADS_W; }
 
-ESIM_API void* esim_create_asym(void* arena, int nSims, int nBlue, int nOrange, int tickSkip, uint32_t seed)
+ESIM_API void* esim_create_mode(void* arena, int nSims, int nBlue, int nOrange, int tickSkip,
+                                uint32_t seed, int mode, const EsimMutators* mutators)
 {
     if (!arena) { g_err = "arena is NULL"; return nullptr; }
+    if (mode < 0 || mode >= N_MODES) { g_err = "invalid mode id (must be 0..5)"; return nullptr; }
     if (nBlue < 1 || nOrange < 1 || nBlue > 5 || nOrange > 5 || (nBlue + nOrange) > MAX_CARS_SIM) {
         g_err = "n_blue and n_orange must be >= 1 with n_blue + n_orange <= 6"; return nullptr;
     }
@@ -1463,16 +2100,26 @@ ESIM_API void* esim_create_asym(void* arena, int nSims, int nBlue, int nOrange, 
     e->arena = (Arena*)arena;
     e->nSims = nSims; e->nCars = nCars; e->tickSkip = tickSkip;
     e->bodyId = BODY_OCTANE;
+    e->cfg = cfgFromMutators(mode, mutators);
     e->counter = 0;
     e->aux.nBlue = nBlue;
-    int totalW = 0;
+    int totalW = 0, maxRows = 32;
     switch (nCars) {
-        case 2: totalW = TOTAL_W_T<2>(); break;
-        case 3: totalW = TOTAL_W_T<3>(); break;
-        case 4: totalW = TOTAL_W_T<4>(); break;
-        case 5: totalW = TOTAL_W_T<5>(); break;
-        default: totalW = TOTAL_W_T<6>(); break;
+        case 2: totalW = TOTAL_W_T<2>(); maxRows = PSolverT<2>::MAX_ROWS; break;
+        case 3: totalW = TOTAL_W_T<3>(); maxRows = PSolverT<3>::MAX_ROWS; break;
+        case 4: totalW = TOTAL_W_T<4>(); maxRows = PSolverT<4>::MAX_ROWS; break;
+        case 5: totalW = TOTAL_W_T<5>(); maxRows = PSolverT<5>::MAX_ROWS; break;
+        default: totalW = TOTAL_W_T<6>(); maxRows = PSolverT<6>::MAX_ROWS; break;
     }
+    int dev = 0, smCount = 24;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, dev);
+    e->maxSlowBlocks = std::min((nSims + 63) / 64, std::max(1, smCount * 2));
+    e->aux.solverStride = e->maxSlowBlocks * 64;
+
+    const int pairs = nCars * (nCars - 1) / 2;
+    const int maxPairs = pairs > 0 ? pairs : 1;
+
     CKR(cudaMalloc(&e->state, (size_t)totalW * 4 * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.touched, sizeof(int32_t) * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.ft, (size_t)9 * nCars * nSims * sizeof(float)), nullptr);
@@ -1488,26 +2135,57 @@ ESIM_API void* esim_create_asym(void* arena, int nSims, int nBlue, int nOrange, 
     CKR(cudaMalloc(&e->aux.nearList, sizeof(int32_t) * nCars * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.hitCount, sizeof(uint32_t) * nCars * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.hits, (size_t)HIT_WORDS * nCars * nSims * sizeof(float)), nullptr);
-    const int pairs = nCars * (nCars - 1) / 2;
     CKR(cudaMalloc(&e->aux.keptStamp, sizeof(uint32_t) * (nCars + pairs) * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.keptArena, sizeof(KeptPoint) * nCars * KEPT_POINTS * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.keptPair, sizeof(KeptPoint) * pairs * MANIFOLD_POINTS * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.noTouchTicks, sizeof(int32_t) * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.epTicks, sizeof(int32_t) * nSims), nullptr);
     CKR(cudaMalloc(&e->aux.dCounter, sizeof(uint32_t)), nullptr);
+    // Global contact-solver buffers (replaces ~19 KB/thread local stack memory)
+    CKR(cudaMalloc(&e->aux.solverRows, sizeof(PRow) * (size_t)maxRows * (size_t)e->aux.solverStride), nullptr);
+    CKR(cudaMalloc(&e->aux.solverFr,   sizeof(FRow) * (size_t)maxRows * (size_t)e->aux.solverStride), nullptr);
+    CKR(cudaMalloc(&e->aux.solverCcm,  sizeof(CCManifold) * (size_t)maxPairs * (size_t)e->aux.solverStride), nullptr);
+
+    // Mode-specific GPU buffers (allocated ONLY for the active mode)
+    if (mode == MODE_HEATSEEKER) {
+        CKR(cudaMalloc(&e->aux.hsTargetTeam, sizeof(int8_t) * nSims), nullptr);
+        CKR(cudaMalloc(&e->aux.hsSpeed, sizeof(float) * nSims), nullptr);
+        CKR(cudaMalloc(&e->aux.hsCooldown, sizeof(int16_t) * nSims), nullptr);
+    } else if (mode == MODE_DROPSHOT) {
+        CKR(cudaMalloc(&e->aux.dsTiles, (size_t)nSims * DS_NUM_TILES), nullptr);
+        CKR(cudaMalloc(&e->aux.dsBallCharge, (size_t)nSims), nullptr);
+        CKR(cudaMalloc(&e->aux.dsLastTeam, (size_t)nSims), nullptr);
+        CKR(cudaMalloc(&e->aux.dsAccumForce, sizeof(float) * nSims), nullptr);
+        CKR(cudaMalloc(&e->aux.dsCooldown, sizeof(int16_t) * nSims), nullptr);
+        CKR(cudaMalloc(&e->aux.dsPrevBallVz, sizeof(float) * nSims), nullptr);
+    } else if (mode == MODE_RUMBLE) {
+        CKR(cudaMalloc(&e->aux.rmbPowerup, (size_t)nSims * nCars), nullptr);
+        CKR(cudaMalloc(&e->aux.rmbTimer, sizeof(float) * nSims * nCars), nullptr);
+        CKR(cudaMalloc(&e->aux.rmbActive, (size_t)nSims * nCars), nullptr);
+        CKR(cudaMalloc(&e->aux.rmbDisruptTimer, sizeof(float) * nSims * nCars), nullptr);
+        CKR(cudaMalloc(&e->aux.rmbSpikeCar, sizeof(int8_t) * nSims), nullptr);
+        CKR(cudaMalloc(&e->aux.rmbSpikeOff, sizeof(float) * 3 * nSims), nullptr);
+        CKR(cudaMalloc(&e->aux.rmbFreezeTimer, sizeof(float) * nSims), nullptr);
+    }
+
     CKR(cudaMemset(e->aux.slowCount, 0, 3 * sizeof(int32_t)), nullptr);
     CKR(cudaMemset(e->aux.dCounter, 0, sizeof(uint32_t)), nullptr);
     e->aux.seed = seed;
     const int bs = 128, nb = (nSims + bs - 1) / bs;
     switch (nCars) {
-        case 2: kResetT<2><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId); break;
-        case 3: kResetT<3><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId); break;
-        case 4: kResetT<4><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId); break;
-        case 5: kResetT<5><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId); break;
-        default: kResetT<6><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId); break;
+        case 2: kResetT<2><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId, e->cfg); break;
+        case 3: kResetT<3><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId, e->cfg); break;
+        case 4: kResetT<4><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId, e->cfg); break;
+        case 5: kResetT<5><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId, e->cfg); break;
+        default: kResetT<6><<<nb, bs>>>(e->state, nSims, nullptr, e->aux, 0u, 1, e->bodyId, e->cfg); break;
     }
     CKR(cudaDeviceSynchronize(), nullptr);
     return e;
+}
+
+ESIM_API void* esim_create_asym(void* arena, int nSims, int nBlue, int nOrange, int tickSkip, uint32_t seed)
+{
+    return esim_create_mode(arena, nSims, nBlue, nOrange, tickSkip, seed, MODE_SOCCAR, nullptr);
 }
 
 ESIM_API void* esim_create(void* arena, int nSims, int nCars, int tickSkip, uint32_t seed)
@@ -1541,6 +2219,25 @@ ESIM_API void esim_free(void* env)
     cudaFree(e->aux.noTouchTicks);
     cudaFree(e->aux.epTicks);
     cudaFree(e->aux.dCounter);
+    cudaFree(e->aux.solverRows);
+    cudaFree(e->aux.solverFr);
+    cudaFree(e->aux.solverCcm);
+    if (e->aux.hsTargetTeam) cudaFree(e->aux.hsTargetTeam);
+    if (e->aux.hsSpeed) cudaFree(e->aux.hsSpeed);
+    if (e->aux.hsCooldown) cudaFree(e->aux.hsCooldown);
+    if (e->aux.dsTiles) cudaFree(e->aux.dsTiles);
+    if (e->aux.dsBallCharge) cudaFree(e->aux.dsBallCharge);
+    if (e->aux.dsLastTeam) cudaFree(e->aux.dsLastTeam);
+    if (e->aux.dsAccumForce) cudaFree(e->aux.dsAccumForce);
+    if (e->aux.dsCooldown) cudaFree(e->aux.dsCooldown);
+    if (e->aux.dsPrevBallVz) cudaFree(e->aux.dsPrevBallVz);
+    if (e->aux.rmbPowerup) cudaFree(e->aux.rmbPowerup);
+    if (e->aux.rmbTimer) cudaFree(e->aux.rmbTimer);
+    if (e->aux.rmbActive) cudaFree(e->aux.rmbActive);
+    if (e->aux.rmbDisruptTimer) cudaFree(e->aux.rmbDisruptTimer);
+    if (e->aux.rmbSpikeCar) cudaFree(e->aux.rmbSpikeCar);
+    if (e->aux.rmbSpikeOff) cudaFree(e->aux.rmbSpikeOff);
+    if (e->aux.rmbFreezeTimer) cudaFree(e->aux.rmbFreezeTimer);
     delete e;
 }
 
@@ -1555,6 +2252,65 @@ ESIM_API int esim_set_body(void* env, int bodyId)
     return 0;
 }
 
+ESIM_API int esim_set_mutators(void* env, const EsimMutators* mutators)
+{
+    Env* e = (Env*)env;
+    if (!e) { g_err = "env is NULL"; return 1; }
+    e->cfg = cfgFromMutators(e->cfg.mode, mutators);
+    invalidateGraphs(e);
+    return 0;
+}
+
+ESIM_API int esim_set_use_item_buf(void* env, const uint8_t* useItem)
+{
+    Env* e = (Env*)env;
+    if (!e) { g_err = "env is NULL"; return 1; }
+    if (e->aux.useItem != useItem) {
+        e->aux.useItem = useItem;
+        invalidateGraphs(e);
+    }
+    return 0;
+}
+
+ESIM_API int esim_export_mode_state(void* env, uint8_t* tilesOut, int32_t* ballChargeOut,
+                                    int32_t* targetTeamOut, int32_t* powerupOut,
+                                    float* powerupTimerOut, uint8_t* powerupActiveOut,
+                                    void* stream)
+{
+    Env* e = (Env*)env;
+    if (!e) { g_err = "env is NULL"; return 1; }
+    const int bs = 128, nb = (e->nSims + bs - 1) / bs;
+    kExportModeState<<<nb, bs, 0, (cudaStream_t)stream>>>(
+        e->nSims, e->nCars, e->aux, e->cfg,
+        tilesOut, ballChargeOut, targetTeamOut, powerupOut, powerupTimerOut, powerupActiveOut);
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
+ESIM_API int esim_set_dropshot_state(void* env, const uint8_t* tilesIn, const int32_t* ballChargeIn,
+                                     const int32_t* lastTeamIn, const uint8_t* mask, void* stream)
+{
+    Env* e = (Env*)env;
+    if (!e) { g_err = "env is NULL"; return 1; }
+    if (e->cfg.mode != MODE_DROPSHOT) { g_err = "env is not in dropshot mode"; return 1; }
+    const int bs = 128, nb = (e->nSims + bs - 1) / bs;
+    kSetDropshotState<<<nb, bs, 0, (cudaStream_t)stream>>>(e->nSims, e->aux, tilesIn, ballChargeIn, lastTeamIn, mask);
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
+ESIM_API int esim_set_rumble_state(void* env, const int32_t* powerupIn, const float* timerIn,
+                                   const uint8_t* activeIn, const uint8_t* mask, void* stream)
+{
+    Env* e = (Env*)env;
+    if (!e) { g_err = "env is NULL"; return 1; }
+    if (e->cfg.mode != MODE_RUMBLE) { g_err = "env is not in rumble mode"; return 1; }
+    const int bs = 128, nb = (e->nSims + bs - 1) / bs;
+    kSetRumbleState<<<nb, bs, 0, (cudaStream_t)stream>>>(e->nSims, e->nCars, e->aux, powerupIn, timerIn, activeIn, mask);
+    CKR(cudaGetLastError(), 1);
+    return 0;
+}
+
 ESIM_API int esim_reset(void* env, const uint8_t* mask, void* stream)
 {
     Env* e = (Env*)env;
@@ -1562,11 +2318,11 @@ ESIM_API int esim_reset(void* env, const uint8_t* mask, void* stream)
     const int bs = 128, nb = (e->nSims + bs - 1) / bs;
     const unsigned cnt = e->counter++;
     switch (e->nCars) {
-        case 2: kResetT<2><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId); break;
-        case 3: kResetT<3><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId); break;
-        case 4: kResetT<4><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId); break;
-        case 5: kResetT<5><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId); break;
-        default: kResetT<6><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId); break;
+        case 2: kResetT<2><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId, e->cfg); break;
+        case 3: kResetT<3><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId, e->cfg); break;
+        case 4: kResetT<4><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId, e->cfg); break;
+        case 5: kResetT<5><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId, e->cfg); break;
+        default: kResetT<6><<<nb, bs, 0, s>>>(e->state, e->nSims, mask, e->aux, cnt, 0, e->bodyId, e->cfg); break;
     }
     CKR(cudaGetLastError(), 1);
     return 0;
@@ -1637,7 +2393,7 @@ ESIM_API int esim_predict_ball(void* env, const float* stateIn, float* out, int 
     if (nSteps < 1 || tickSkip < 1) { g_err = "n_steps and tick_skip must be >= 1"; return 1; }
     const int bs = 64, nb = (e->nSims + bs - 1) / bs;
     kPredictBall<<<nb, bs, 0, (cudaStream_t)stream>>>(e->arena->dv, e->nSims, esim_state_width(e->nCars), stateIn, out,
-                                                      nSteps, tickSkip);
+                                                      nSteps, tickSkip, e->cfg);
     CKR(cudaGetLastError(), 1);
     return 0;
 }
@@ -1781,7 +2537,7 @@ ESIM_API int esim_predict_ball_live(void* env, const uint8_t* dirtyMask, float* 
     if (nSteps < 1 || tickSkip < 1) { g_err = "n_steps and tick_skip must be >= 1"; return 1; }
     const int bs = 64, nb = (e->nSims + bs - 1) / bs;
     kPredictBallLive<<<nb, bs, 0, (cudaStream_t)stream>>>(e->arena->dv, e->state, e->nSims, dirtyMask, out,
-                                                          nSteps, tickSkip);
+                                                          nSteps, tickSkip, e->cfg);
     CKR(cudaGetLastError(), 1);
     return 0;
 }
