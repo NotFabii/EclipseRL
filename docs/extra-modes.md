@@ -10,9 +10,9 @@ All modes run on the GPU out of the box even when you only have Soccar collision
 |---|---|---|
 | `soccar` | Standard 1v1 / 2v2 / 3v3 / asymmetric arena | — |
 | `heatseeker` | Homing ball trajectory toward opponent goal, speed escalation on car & backboard hits | `state.target_team` `[N]` |
-| `hoops` | Compact court (`[-2966,2966] x [-3581,3581] x [0,1820]`), raised rims & backboards, pop-up kickoff, downward-only hoop scoring | — |
-| `snowday` | Low-profile sliding puck, low restitution, low ice friction, upright torque stability | — |
-| `dropshot` | Hexagonal arena + 140 hex floor tiles, passive boost recharge, ball charge `0/1/2` from touches, tile damage & floor-hole scoring | `state.tiles` `[N, 140]`, `state.ball_charge` `[N]` |
+| `hoops` | Compact court (`[-2966,2966] x [-3581,3581] x [0,1820]`), raised rims & backboards, pop-up kickoff, downward-only hoop scoring (**0.67 uu** median across 68 real 120 Hz SSL 2v2 clips) | — |
+| `snowday` | Real puck dimensions (`r=118.37, h=66.5, m=50 BT`), low restitution, calibrated ice friction (`0.15`) & ground-stick force, upright torque stability (**2.88 uu** @ 1 s slide) | — |
+| `dropshot` | Hexagonal arena + 140 hex floor tiles, exact `10.0 boost/s` passive recharge, calibrated `0.245` ball friction, ball charge `0/1/2`, tile damage & floor-hole scoring (**0.49 uu** median across 64 real 120 Hz SSL 2v2 clips) | `state.tiles` `[N, 140]`, `state.ball_charge` `[N]` |
 | `rumble` | All 11 powerups (`1=spikes` .. `11=tornado`), 10 s charge timer, 9th control channel (`use_item`) or `use_item` tensor | `state.powerup`, `state.powerup_timer`, `state.powerup_active` |
 
 ```python

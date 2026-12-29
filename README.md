@@ -18,12 +18,12 @@ clusters over NCCL.
 - **All 6 Rocket League modes + Mutators on GPU:** `soccar`, `heatseeker`, `hoops`, `snowday`, `dropshot` (140 destructible hex tiles + ball charge), and `rumble` (all 11 powerups), plus configurable physics `Mutators`.
 - **Blazing fast:** **20.08M** arena ticks/s in 1v1 on an RTX 4060 (~167,000x real time), **1.59M** training agent steps/s end-to-end on one RTX 4060, and up to **7.99M** steps/s on 2x RTX 5090.
 - **Fused v3 CUDA kernels:** deterministic zero-atomic kernels for `PPO` loss, action sampling, `RMSNorm`, **`FusedExtObs` (~9x faster)**, and 14-term **`ConfigurableReward` (>100x faster)**, plus optional **`FP8Linear`** on RTX 40/50 & Hopper/Blackwell.
-- **Measured against the real game:** [306 scenes recorded at 120 Hz in Rocket League](docs/accuracy.md) — median error under **1 uu** after a full second, including 4-wheel flip resets and all six hitboxes.
+- **Measured against the real game:** [306 Soccar scenes](docs/accuracy.md) plus [extra-mode 120 Hz & SSL matches](docs/extra-modes.md) recorded in Rocket League — median error under **1 uu** after a full second in Soccar, Hoops (`0.67 uu`), and Dropshot (`0.49 uu`), including 4-wheel flip resets and all six hitboxes.
 - **Offline Web Control Panel (`eclipse-ui`):** zero-dependency local dashboard with live KPIs & charts, on-the-fly hyperparameter & reward tuning without restarting, live VRAM/parameter estimator, 60 FPS 3D arena viewer across all 6 modes, Bradley-Terry Elo league table, and 1-click RLBot v5 `.zip` export.
-- **Search, Eval & Hackable PyTorch:** GPU `BatchedLookaheadSearch` (~9–11 ms on RTX 4060), automated `EvalHarness`, `ReplayStartPool`, `GRUActorCritic`, `MultiDiscrete`/`Continuous`/`Rumble` action parsers, and plain PyTorch tensors you can swap or build your own algorithm on.
-- **Reproducible & Battle-Tested:** bit-identical physics runs on the same GPU/build, 322 automated tests, and direct [RLBot v5 export](docs/rlbot.md).
+- **Search, Eval, Pre-Tuned Starter Bot & Hackable PyTorch:** GPU `BatchedLookaheadSearch` (~9–11 ms on RTX 4060), automated `EvalHarness`, `ReplayStartPool`, `GRUActorCritic`, `MultiDiscrete`/`Continuous`/`Rumble` action parsers, a ready-to-run [pre-tuned starter bot](docs/starter-bot.md), and plain PyTorch tensors you can swap or build your own algorithm on.
+- **Reproducible & Battle-Tested:** bit-identical physics runs on the same GPU/build, 325+ automated tests, and direct [RLBot v5 export](docs/rlbot.md).
 
-**[Documentation](docs/README.md):** [Getting started](docs/getting-started.md) · [Simulator](docs/simulator.md) ·
+**[Documentation](docs/README.md):** [Getting started](docs/getting-started.md) · [Starter bot](docs/starter-bot.md) · [Simulator](docs/simulator.md) ·
 [Extra modes & mutators](docs/extra-modes.md) · [Web Control Panel](docs/control-panel.md) · [Training](docs/training.md) ·
 [Real-game accuracy](docs/accuracy.md) · [RLBot v5](docs/rlbot.md) · [Multi-GPU & clusters](docs/multi-gpu.md)
 
@@ -67,10 +67,14 @@ eclipse-ui --meshes path/to/collision_meshes
 Open `http://127.0.0.1:8765` to configure runs, watch live 3D previews in all 6 modes, tune hyperparameters mid-run, or
 export RLBot v5 bots with one click.
 
-**4. Or train straight from the CLI:**
+**4. Or train straight from the CLI** (minimal baseline or the [pre-tuned starter bot](docs/starter-bot.md)):
 
 ```bash
+# Minimal baseline
 python examples/train.py --meshes path/to/collision_meshes --sims 4096 --modes 1,2,3 --batch 393216 --minibatch 32768
+
+# Pre-tuned multi-mode starter bot (fast / balanced / long presets)
+python examples/starter_bot.py --meshes path/to/collision_meshes --preset balanced --modes 1,2,3
 ```
 
 **5. Render a 3D clip** or [export to RLBot v5](docs/rlbot.md):
@@ -126,7 +130,7 @@ regression:
 | `soccar` | Standard 1v1 / 2v2 / 3v3 & asymmetric teams (`n_blue`), all 6 hitboxes, 4-wheel flip resets | `soccar/*.cmf` |
 | `heatseeker` | Homing ball curve toward opponent goal, speed escalation on touches & backboards, `state.target_team` | `soccar/*.cmf` |
 | `hoops` | Hoops court (`[-2966,2966] x [-3581,3581]`), raised rims & backboards, pop-up kickoff, downward hoop scoring | `hoops/*.cmf` or built-in |
-| `snowday` | Flat cylinder puck (`r=114.25, h=62.5`), ice sliding friction, low bounce, upright torque stability | `soccar/*.cmf` |
+| `snowday` | Flat cylinder puck (`r=118.37, h=66.5`), ice sliding friction, low bounce, upright torque stability | `soccar/*.cmf` |
 | `dropshot` | Hexagonal arena + **140 GPU hex floor tiles** (`state.tiles`), ball charge `0/1/2` (`state.ball_charge`), floor-hole scoring | `dropshot/*.cmf` or built-in |
 | `rumble` | All **11 powerups** (Spikes, Plunger, Haymaker, Boot, Magnet, Grapple, Disruptor, Freezer, Power Hitter, Swapper, Tornado), 10s timer, 9th `use_item` control channel | `soccar/*.cmf` |
 
@@ -207,8 +211,10 @@ info = ppo.train_iteration()
 | **Starts & Opponents** | `Starts` (`air`, `wall`, `shot`, `save`, `dribble`, `random`), **`ReplayStartPool`** (GPU replay snapshots), **`OpponentPool`** (PFSP), **`EvalHarness`** (Bradley-Terry Elo) |
 | **Search & Deployment** | GPU **`BatchedLookaheadSearch`** (PUCT / Gumbel lookahead), pure-NumPy **RLBot v5 export** (`export_rlbot`) |
 
-The defaults are intentionally a clean baseline to build on, not a pre-tuned bot. See [Training](docs/training.md) for
-all options.
+The defaults in `examples/train.py` are intentionally a clean baseline to build on. If you want a pre-tuned
+out-of-the-box training recipe with anti-plateau PBRS shaping, `Starts`, PFSP `OpponentPool`, cosine LR, and
+`fast`/`balanced`/`long` presets, start with [`examples/starter_bot.py`](examples/starter_bot.py) — see
+[Starter bot](docs/starter-bot.md) and [Training](docs/training.md).
 
 ---
 
@@ -337,6 +343,15 @@ in Unreal units (a car is ~118 uu long):
 [Accuracy](docs/accuracy.md) details the spread, what was measured in the game, and known differences. Run
 `pytest tests/test_accuracy.py` to replay all 306 recordings on your own GPU.
 
+**Extra modes (calibrated against real 120 Hz Rocket League & live 2v2 SSL matches):**
+
+| Mode | Real-game 120 Hz validation | Median ball error @ 1s |
+|---|---|---:|
+| **Hoops** | 68 clean 1s clips from real 2v2 SSL matches (`Swishy`) | **0.67 uu** (`0.73 uu` on arena/rim bounces) |
+| **Dropshot** | 64 clean 1s clips from real 2v2 SSL matches (`Droppy`) | **0.49 uu** (`0.34 uu` on arena/floor bounces) |
+| **Snow Day** | Controlled 120 Hz puck slide & wall bounce | **2.88 uu** |
+| **Heatseeker** | Controlled 120 Hz car-touch homing curve | **4.20 uu** (`6.90 uu` @ 2s) |
+
 EclipseRL began as a CUDA port of [RocketSim](https://github.com/ZealanL/RocketSim) and incorporates mechanics and
 constants documented in RocketGPU (such as wheel-ball contacts for flip resets). All six hitboxes have their own
 wheels, inertia, and steering curves. **Not included:** match clock and overtime.
@@ -379,9 +394,9 @@ with zero per-step CPU syncs.
 eclipse_rl/    Python package: simulator bindings, env, PPO, Muon, FP8, search, Elo harness, RLBot v5 export
   ui/          Offline Web Control Panel (HTTP/SSE server, LiveBridge, dark SPA, 60 FPS 3D arena viewer)
 sim/           CUDA physics core (all 6 modes + mutators), host arena loader, and fused C/CUDA kernels
-examples/      train.py, render.py
+examples/      train.py, starter_bot.py, render.py
 tools/         benchmark.py, evaluate.py, export_rlbot.py, parity harness against RocketSim
-tests/         322 pytest tests (set ECLIPSE_MESHES to run GPU simulator & accuracy suites)
+tests/         325+ pytest tests (set ECLIPSE_MESHES to run GPU simulator & accuracy suites)
 ```
 
 ---
@@ -390,7 +405,8 @@ tests/         322 pytest tests (set ECLIPSE_MESHES to run GPU simulator & accur
 
 ### Version 3.0
 
-- **All 5 Extra Modes + Mutators on GPU:** `heatseeker`, `hoops`, `snowday`, `dropshot` (140 GPU hex floor tiles + ball charge), and `rumble` (all 11 powerups + 9th `use_item` control channel), plus `Mutators`, automatic real `.cmf` loading for `soccar`/`hoops`/`dropshot` with procedural fallback, and a global contact-solver workspace (**-42% 3v3 VRAM**, **+48%** heavy-contact 3v3 speed, zero Soccar accuracy regression).
+- **All 5 Extra Modes + Mutators on GPU (calibrated against real 120 Hz Rocket League):** `heatseeker` (`4.20 uu` homing @ 1s), `hoops` (`0.67 uu` median on SSL 2v2 matches), `snowday` (`2.88 uu` puck slide @ 1s), `dropshot` (`0.49 uu` median on SSL 2v2 matches, 140 GPU hex floor tiles + ball charge), and `rumble` (all 11 powerups + 9th `use_item` control channel), plus `Mutators`, automatic real `.cmf` loading for `soccar`/`hoops`/`dropshot` with procedural fallback, and a global contact-solver workspace (**-42% 3v3 VRAM**, **+48%** heavy-contact 3v3 speed, zero Soccar accuracy regression).
+- **Pre-tuned Starter Bot (`examples/starter_bot.py`):** drop-in multi-mode PPO recipe (`fast`, `balanced`, `long` presets) with CUDA-graph-compatible anti-plateau PBRS `StarterReward`, `Starts`, PFSP `OpponentPool`, cosine LR, and 1-command RLBot v5 export — see [Starter bot](docs/starter-bot.md).
 - **Fused v3 CUDA kernels:** deterministic zero-atomic `FusedExtObs` (**~9x** faster than PyTorch) and 14-term `ConfigurableReward` + `RewardWeights` (**>100x** faster than PyTorch, FP32 & BF16, CPU fallback).
 - **Web Control Panel (`eclipse-ui`):** zero-dependency offline browser dashboard with live KPIs & charts, visual launch & VRAM estimator, on-the-fly `LiveBridge` tuning, 60 FPS 3D arena viewer across all 6 modes, Bradley-Terry Elo league table, and 1-click RLBot v5 `.zip` export.
 - **ML & Search modules:** `MultiDiscreteAction`, `ContinuousAction`, `RumbleAction`, `FP8Linear` / `convert_to_fp8` (`--fp8`), `ReplayStartPool`, `FrameStackObs`, `GRUActorCritic`, GPU `BatchedLookaheadSearch`, and automated `EvalHarness`.

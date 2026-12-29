@@ -80,6 +80,7 @@ constexpr float DS_APOTHEM_Y           = 4655.f;    // flat back walls at y = +/
 constexpr float DS_CIRCUM_X            = 5375.f;    // side hexagon vertices at x = +/- 5375, y = 0
 constexpr float DS_HEIGHT              = 2020.f;
 constexpr float DS_BALL_RADIUS         = 100.2565f;
+constexpr float DS_BALL_FRICTION       = 0.245f;    // measured on real 120 Hz SSL Dropshot bounces (394/1604 = 0.246)
 constexpr float DS_BOOST_RECHARGE      = 10.f;      // passive boost recharge (boost/s)
 constexpr float DS_TILE_DX             = 768.f;     // flat-to-flat hex width (uu)
 constexpr float DS_TILE_DY             = 665.10751f;// 768 * sqrt(3)/2 row-to-row center distance (uu)
@@ -171,6 +172,7 @@ ESIM_HD SimCfg simCfgForMode(int mode)
         c.isDefaultSoccar = 0;
     } else if (mode == MODE_DROPSHOT) {
         c.ballRadius = DS_BALL_RADIUS;
+        c.ballFriction = DS_BALL_FRICTION;
         c.boostRecharge = DS_BOOST_RECHARGE;
         c.isDefaultSoccar = 0;
     } else if (mode != MODE_SOCCAR) {
