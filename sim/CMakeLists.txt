@@ -16,7 +16,7 @@ set(CMAKE_CUDA_STANDARD 17)
 # CPU == GPU). With ESIM_FMAD=ON the kernel is ~4-7 % faster.
 option(ESIM_FMAD "Allow FMA contraction in the kernels" OFF)
 
-add_library(eclipse_sim SHARED capi/eclipse_sim.cu host/arena_host.cpp)
+add_library(eclipse_sim SHARED capi/eclipse_sim.cu capi/eclipse_kernels_v3.cu host/arena_host.cpp)
 set_source_files_properties(host/arena_host.cpp PROPERTIES LANGUAGE CXX)
 target_compile_options(eclipse_sim PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
                        $<$<COMPILE_LANGUAGE:CUDA>:--threads=6>)     # compiles for several architectures at the same time
