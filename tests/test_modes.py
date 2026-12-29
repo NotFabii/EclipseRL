@@ -339,7 +339,7 @@ def test_hoops_popup_bounds_bounce_and_vertical_goal(meshes):
         assert (st0.car_pos[..., 0].abs() < 2966.0).all()
         assert (st0.car_pos[..., 1].abs() < 3581.0).all()
 
-        # 2. Higher-bouncing Hoops ball vs Soccar (measure post-bounce apex)
+        # 2. Hoops ball bounce matches real 120 Hz RL restitution (0.600) with larger radius (96.38 vs 91.25 uu)
         for sim in (hoops, soccar):
             s = sim.state.clone()
             s[:, 0:9] = 0.0
@@ -362,7 +362,9 @@ def test_hoops_popup_bounds_bounce_and_vertical_goal(meshes):
             if s_bounced:
                 s_max = max(s_max, soccar.view().ball_pos[0, 2].item())
         assert h_bounced and s_bounced
-        assert h_max > s_max + 30.0, f"Hoops ball should bounce higher ({h_max} vs {s_max})"
+        assert h_max > s_max and abs(h_max - s_max) < 15.0, (
+            f"Hoops ball should match RL 0.600 restitution with larger radius ({h_max} vs {s_max})"
+        )
 
         # 3. Downward-through-hoop scores (Blue on +Y hoop, Orange on -Y hoop)
         s = hoops.state.clone()

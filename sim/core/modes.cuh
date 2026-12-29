@@ -51,21 +51,27 @@ constexpr float HOOPS_RIM_Z            = 365.f;
 constexpr float HOOPS_RIM_RX           = 720.f;
 constexpr float HOOPS_RIM_RY           = 349.f;
 constexpr float HOOPS_BALL_RADIUS      = 96.3831f;
-constexpr float HOOPS_BALL_RESTITUTION = 0.665f;
+constexpr float HOOPS_BALL_RESTITUTION = 0.600f;    // measured 0.5999 on real 120 Hz Hoops backboard & floor
+constexpr float HOOPS_GOAL_TRIGGER_Z   = 275.f;     // measured <276.2 uu on real 120 Hz Hoops swish
 constexpr float HOOPS_KICKOFF_POPUP_VZ = 1000.f;
 
-// Snowday (hockey puck)
-constexpr float PUCK_RADIUS            = 114.25f;
-constexpr float PUCK_HEIGHT            = 62.5f;
-constexpr float PUCK_HALF_H            = 31.25f;
+// Snowday (hockey puck — measured on real 120 Hz Snowday recordings)
+constexpr float PUCK_RADIUS            = 118.36543f;// real RL CylinderShape diameter 236.730865 / 2
+constexpr float PUCK_HEIGHT            = 66.5f;     // real RL CylinderShape height 66.50
+constexpr float PUCK_HALF_H            = 31.05f;    // real RL resting center z = 31.04 uu
+constexpr float PUCK_MASS_BT           = 50.f;      // RocketSim / real RL puck mass (vs 30.0 Soccar ball)
 constexpr float PUCK_RESTITUTION       = 0.1f;
-constexpr float PUCK_FRICTION          = 0.1f;
+constexpr float PUCK_FRICTION          = 0.15f;     // matches real flat ice decel (-179 uu/s^2) w/ ground stick
+constexpr float PUCK_STICK_ACCEL_UU    = 256.f;     // real RL downward ground-stick accel (-2.13 uu/s per tick)
 
-// Heatseeker
+// Heatseeker (fitted to real 120 Hz Heatseeker recordings)
 constexpr float HS_INIT_SPEED          = 2900.f;
 constexpr float HS_SPEED_INC           = 85.f;
 constexpr float HS_MAX_SPEED           = 4600.f;
-constexpr float HS_GOAL_TARGET_Z       = 320.f;
+constexpr float HS_GOAL_TARGET_Z       = 350.f;
+constexpr float HS_BLEND_XY            = 1.30f;     // rad/s-scale horizontal homing blend (full real gravity)
+constexpr float HS_BLEND_Z             = 0.65f;     // vertical homing blend (full real gravity)
+constexpr float HS_SPEED_ALPHA         = 0.305f;    // per-tick exponential ramp to target speed
 
 // Dropshot (hexagonal arena + 140 hex floor tiles: 70 blue on -Y, 70 orange on +Y)
 constexpr int   DS_NUM_TILES           = 140;
@@ -102,11 +108,18 @@ struct SimCfg {
     ESIM_HD float ballR_BT() const {
         return isDefaultSoccar ? (BALL_RADIUS * UU_TO_BT) : (ballRadius * UU_TO_BT);
     }
+    ESIM_HD float ballMassBT() const {
+        return (mode == MODE_SNOWDAY) ? PUCK_MASS_BT : BALL_MASS_BT;
+    }
+    ESIM_HD float ballInvMass() const {
+        return (mode == MODE_SNOWDAY) ? (1.f / PUCK_MASS_BT) : (1.f / BALL_MASS_BT);
+    }
     ESIM_HD float ballInvI() const {
         if (isDefaultSoccar) return 1.f / (0.4f * BALL_MASS_BT * (BALL_RADIUS * UU_TO_BT) * (BALL_RADIUS * UU_TO_BT));
         const float r = ballRadius * UU_TO_BT;
+        const float m = ballMassBT();
         const float k = (mode == MODE_SNOWDAY) ? 0.5f : 0.4f;
-        return 1.f / fmaxf(k * BALL_MASS_BT * r * r, 1e-4f);
+        return 1.f / fmaxf(k * m * r * r, 1e-4f);
     }
     ESIM_HD float ballContactThr() const {
         if (isDefaultSoccar) return CONTACT_BREAKING_FRAC * (BALL_RADIUS * UU_TO_BT + 0.08f);
@@ -211,7 +224,7 @@ ESIM_HD int hoopsCheckGoal(V3 posBT, V3 velBT)
     const float x = posBT.x * BT_TO_UU;
     const float y = posBT.y * BT_TO_UU;
     const float z = posBT.z * BT_TO_UU;
-    if (z >= HOOPS_RIM_Z - 15.f) return 0;
+    if (z >= HOOPS_GOAL_TRIGGER_Z) return 0;
     const float ex = x / HOOPS_RIM_RX;
     const float ey = (fabsf(y) - HOOPS_RIM_Y) / HOOPS_RIM_RY;
     if (ex * ex + ey * ey <= 1.0f) {

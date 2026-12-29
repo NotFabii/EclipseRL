@@ -558,9 +558,11 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
     if (!ballSleepAtStart) ball.vel *= powf(1.f - BALL_DRAG, dt);
     PBody& Bb = S.body[0];
     Bb.v = ball.vel; Bb.w = ball.ang; Bb.pos = ball.pos;
-    Bb.extF = ballSleepAtStart ? zero3() : v3(0.f, 0.f, gravZ * UU_TO_BT * dt);
+    const float snowStick = (isSnow && !skipBallFloor && ball.pos.z <= (PUCK_HALF_H + 6.f) * UU_TO_BT)
+                                ? (PUCK_STICK_ACCEL_UU * UU_TO_BT * dt) : 0.f;
+    Bb.extF = ballSleepAtStart ? zero3() : v3(0.f, 0.f, gravZ * UU_TO_BT * dt - snowStick);
     Bb.extT = zero3();
-    Bb.invMass = BALL_INV_MASS;
+    Bb.invMass = cfg.ballInvMass();
     Bb.Iw = {v3(ballInvI, 0, 0), v3(0, ballInvI, 0), v3(0, 0, ballInvI)};
     Bb.dLin = Bb.dAng = Bb.push = Bb.turn = zero3();
     // --- Cars: bodies

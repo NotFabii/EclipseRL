@@ -1035,15 +1035,10 @@ kModePostTickT(uint32_t* __restrict__ g, int nSims, int32_t* __restrict__ goal, 
         if (touchCar >= 0 && cd <= 0) {
             const int team = (int)(ldU(g, CAR_W0 + touchCar * CAR_WN + 36, i, nSims) & 1u);
             target = 1 - team; // Blue (0) hits toward Orange (+Y, 1); Orange (1) hits toward Blue (-Y, 0)
-            spd = (spd < HS_INIT_SPEED) ? HS_INIT_SPEED : fminf(spd + HS_SPEED_INC, fminf(HS_MAX_SPEED, cfg.ballMaxSpeed));
+            // Real 120 Hz Heatseeker: first hit targets HS_INIT_SPEED + HS_SPEED_INC (2985 uu/s), no instant snap
+            spd = (spd < HS_INIT_SPEED) ? fminf(HS_INIT_SPEED + HS_SPEED_INC, fminf(HS_MAX_SPEED, cfg.ballMaxSpeed))
+                                        : fminf(spd + HS_SPEED_INC, fminf(HS_MAX_SPEED, cfg.ballMaxSpeed));
             cd = 18;
-            const float targetY = (target == 1) ? ARENA_EXTENT_Y : -ARENA_EXTENT_Y;
-            const V3 toGoal = safeNormalized(v3(0.f, targetY * UU_TO_BT, HS_GOAL_TARGET_Z * UU_TO_BT) - ball.pos);
-            V3 curDir = isZero(ball.vel) ? toGoal : safeNormalized(ball.vel);
-            V3 launchDir = safeNormalized(curDir * 0.35f + toGoal * 0.65f);
-            launchDir.z = fmaxf(launchDir.z, 0.12f);
-            launchDir = safeNormalized(launchDir);
-            ball.vel = launchDir * (spd * UU_TO_BT);
             ball.sleeping = 0;
         } else if (target >= 0 && cd <= 0) {
             const float xUU = ball.pos.x * BT_TO_UU;
@@ -1062,20 +1057,18 @@ kModePostTickT(uint32_t* __restrict__ g, int nSims, int32_t* __restrict__ goal, 
             const float targetY = (target == 1) ? ARENA_EXTENT_Y : -ARENA_EXTENT_Y;
             const V3 toGoal = v3(0.f, targetY * UU_TO_BT, HS_GOAL_TARGET_Z * UU_TO_BT) - ball.pos;
             const V3 dirToGoal = safeNormalized(toGoal);
-            // Counteract gravity partially while homing for authentic curving arc
-            ball.vel.z -= (cfg.gravity * UU_TO_BT * TICK_DT) * 0.55f;
             const float curSpd = len(ball.vel);
-            const float desSpd = fmaxf(spd, HS_INIT_SPEED) * UU_TO_BT;
+            const float desSpd = fmaxf(spd, HS_INIT_SPEED + HS_SPEED_INC) * UU_TO_BT;
             if (curSpd < 1e-4f) {
                 ball.vel = dirToGoal * desSpd;
             } else {
                 const V3 curDir = ball.vel * (1.f / curSpd);
-                const float bx = 1.85f * TICK_DT, bz = 1.35f * TICK_DT;
+                const float bx = HS_BLEND_XY * TICK_DT, bz = HS_BLEND_Z * TICK_DT;
                 const V3 newDir = safeNormalized(v3(
                     curDir.x + (dirToGoal.x - curDir.x) * bx,
                     curDir.y + (dirToGoal.y - curDir.y) * bx,
                     curDir.z + (dirToGoal.z - curDir.z) * bz));
-                const float newSpd = curSpd + (desSpd - curSpd) * (3.5f * TICK_DT);
+                const float newSpd = curSpd + (desSpd - curSpd) * HS_SPEED_ALPHA;
                 ball.vel = newDir * newSpd;
             }
             ball.sleeping = 0;
