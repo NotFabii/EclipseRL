@@ -10,9 +10,9 @@ authors:
     alias: NotFabii
 repository-code: https://github.com/NotFabii/EclipseRL
 url: https://github.com/NotFabii/EclipseRL
-license: Apache-2.0
-version: 2.1.0
-date-released: 2026-12-28
+license: GPL-3.0-only
+version: 3.0.0
+date-released: 2026-12-29
 keywords:
   - rocket-league
   - reinforcement-learning

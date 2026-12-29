@@ -431,8 +431,14 @@ tests/         325+ pytest tests (set ECLIPSE_MESHES to run GPU simulator & accu
 
 ## License & Attribution
 
-Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). If you build on EclipseRL's CUDA simulator,
-real-game physics findings, or 120 Hz recording datasets, please credit EclipseRL (`NotFabii`) — see
-[CITATION.cff](CITATION.cff). Parts of `sim/core` reproduce RocketSim and RocketGPU behaviour (MIT) and contain altered
-ports of Bullet routines (zlib); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Not affiliated with Psyonix or
-Epic Games.
+**GNU General Public License v3.0 (`GPL-3.0-only`)** with **Section 7(b) Attribution Terms** — see [LICENSE](LICENSE)
+and [NOTICE](NOTICE).
+
+Under GPLv3 + Section 7(b), any redistribution or derivative project incorporating EclipseRL code (such as the CUDA
+physics simulator, extra-mode physics, fused CUDA kernels, or 120 Hz recording datasets) must be released under GPLv3,
+retain `NOTICE`, and **prominently credit EclipseRL (`NotFabii`) in its primary README**, explicitly stating which
+components were derived from EclipseRL — see [NOTICE](NOTICE) and [CITATION.cff](CITATION.cff). Releases up to v2.2.1
+remain under their original Apache-2.0 license.
+
+Parts of `sim/core` reproduce RocketSim and RocketGPU behaviour (MIT) and contain altered ports of Bullet routines
+(zlib); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Not affiliated with Psyonix or Epic Games.

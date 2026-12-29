@@ -1,16 +1,36 @@
 EclipseRL
-Copyright 2026 Fabian (NotFabii) and The EclipseRL Authors
+Copyright (C) 2026 Fabian (NotFabii) and The EclipseRL Authors
 https://github.com/NotFabii/EclipseRL
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
-Under Section 4(d) of the Apache License 2.0, any redistribution or derivative work must
-retain this NOTICE file. If you use EclipseRL's CUDA simulator, real-game physics rules,
-or recorded 120 Hz datasets (tests/data/real_game.npz, tests/data/real_demos.npz),
-please credit EclipseRL (NotFabii).
+This program is free software licensed under the GNU General Public License,
+Version 3 (GPL-3.0-only; see LICENSE), subject to the following Additional Terms
+permitted under Section 7(b) of the GNU General Public License, Version 3:
 
-It includes material derived from third-party software under other licenses:
-- RocketSim (MIT License, Copyright (c) 2022 ZealanL) and RocketGPU (MIT License, Copyright (c) 2026 Cosmic Skye):
-  physics behaviour and real-game constants reproduced in sim/core.
-- Bullet Physics 3.24 (zlib License, Copyright (c) 2003-2006 Erwin Coumans): altered ports of solver and collision
-  routines in sim/core (marked in each file header).
-See THIRD_PARTY_NOTICES.md for the full license texts.
+ADDITIONAL TERMS UNDER SECTION 7(b) OF THE GNU GPL v3:
+Pursuant to Section 7(b) of the GNU General Public License, Version 3, any
+redistribution, modification, or derivative work that incorporates or is based
+on EclipseRL (in whole or in part) must preserve these reasonable legal notices
+and author attributions by:
+  1. Retaining this NOTICE file and all copyright notices in the source
+     distribution; and
+  2. Prominently crediting "EclipseRL by Fabian (NotFabii)" with a link to
+     https://github.com/NotFabii/EclipseRL in the derivative project's primary
+     README (and any documentation or about notice listing dependencies or
+     credits), explicitly stating which components were derived from EclipseRL
+     (for example: the CUDA physics simulator, extra-mode physics, fused CUDA
+     training kernels, or 120 Hz real-game recording datasets).
+
+License history:
+- Releases up to v2.2.1 were licensed under the Apache License, Version 2.0
+  (compatible with GPLv3 for incorporation into v3.0.0+).
+- Releases from v3.0.0 onward are licensed under GPL-3.0-only with the Section
+  7(b) attribution terms above.
+
+Third-party software notices:
+- RocketSim (MIT License, Copyright (c) 2022 ZealanL) and RocketGPU (MIT
+  License, Copyright (c) 2026 Cosmic Skye): physics behaviour and real-game
+  constants reproduced in sim/core.
+- Bullet Physics 3.24 (zlib License, Copyright (c) 2003-2006 Erwin Coumans):
+  altered ports of solver and collision routines in sim/core (marked in each
+  file header).
+See THIRD_PARTY_NOTICES.md for the full third-party license texts.
