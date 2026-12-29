@@ -97,9 +97,11 @@ def test_all_modes_stress_and_determinism(meshes, mode):
         b.close()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("mode", ["hoops", "dropshot"])
-def test_procedural_modes_work_without_mode_cmf(tmp_path, mode):
+def test_procedural_modes_work_without_mode_cmf(meshes, tmp_path, mode):
     """Hoops and Dropshot work out of the box with procedural geometry even when folder has no .cmf files."""
+    _ = meshes  # require built GPU simulator environment
     sim = Sim(str(tmp_path), 16, n_cars=2, tick_skip=8, seed=1, mode=mode)
     try:
         ctl = torch.zeros(16, 2, 8, device="cuda")
