@@ -212,7 +212,7 @@ With `--shared-layers 2 --play-ahead` (overlapping rollout and update on two CUD
 **Compared with [GoofPPO](https://github.com/Animentors/GoofPPO) 1.2** (`--features cuda`, cuBLASLt + CUDA graphs + auto-tuned `play_ahead`). Both measured on the exact same PC
 (RTX 4060, AMD Ryzen 5 5500, Windows 11), 1v1 training in agent steps per second:
 
-| Cars | EclipseRL 2.2 | GoofPPO 1.2 (CPU physics) | GoofPPO 1.2 (GPU physics*) | Speedup vs CPU / GPU |
+| Cars | EclipseRL 2.2 | GoofPPO 1.2 (CPU physics) | GoofPPO 1.2 (EclipseRL physics*) | Speedup vs CPU / EclipseRL |
 |---:|---:|---:|---:|---:|
 | 2,048 | **424k** | 325k | 355k | **1.30x** / **1.19x** |
 | 4,096 | **517k** | 354k | 461k | **1.46x** / **1.12x** |
