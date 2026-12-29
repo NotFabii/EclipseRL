@@ -271,7 +271,7 @@ def test_fused_default_obs_and_reward_match_pytorch(meshes, n_cars, n_blue):
 
 
 def test_swiglu_residual_and_entity_attention_roundtrip():
-    obs_size = DefaultObs().size()
+    obs_size = DefaultObs(device="cpu").size()
     for kwargs in (
         dict(activation="swiglu", norm="rmsnorm", residual=True),
         dict(activation="relu", norm="layernorm", residual=True),
@@ -287,7 +287,7 @@ def test_swiglu_residual_and_entity_attention_roundtrip():
 
 
 def test_action_masking_rules_and_roof_recovery():
-    obs_size = DefaultObs().size()
+    obs_size = DefaultObs(device="cpu").size()
     net = ActorCritic(obs_size, 90, (32,), mask_actions=True)
     x = torch.zeros(3, obs_size)
     # Row 0: on ground -> air-only jump=0 actions (indices >= 24 with jump=0) masked
