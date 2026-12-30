@@ -445,4 +445,5 @@ remain under their original Apache-2.0 license.
 Parts of `sim/core` reproduce [RocketSim](https://github.com/ZealanL/RocketSim) and
 [RocketGPU](https://github.com/thecosmicskye/RocketGPU) behaviour (MIT) and contain altered ports of
 [Bullet](https://github.com/bulletphysics/bullet3) routines (zlib); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-Thanks also to [RLGym](https://github.com/lucas-emery/rocket-league-gym). Not affiliated with Psyonix or Epic Games.
+Thanks also to [RLGym](https://github.com/lucas-emery/rocket-league-gym) and GoofPPO by Animentors (which inspired
+several v2.2 learner options and config names such as `play_ahead`). Not affiliated with Psyonix or Epic Games.
