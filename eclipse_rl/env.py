@@ -300,7 +300,8 @@ class Env:
                  timeout_seconds: float = 300.0, obs_builder=None, action_parser=None, reward_fn=None,
                  device="cuda", body: int | str = "octane", no_touch_seconds: float = 0.0,
                  starts: Starts | None = None, n_cars: int | None = None, n_blue: int | None = None,
-                 latency: int = 0, mode: str = "soccar", mutators=None):
+                 latency: int = 0, mode: str = "soccar", mutators=None,
+                 arena_path: str | None = None, match_length_s: float = 0.0):
         total_cars = (2 * team_size) if n_cars is None else int(n_cars)
         blue_cars = (total_cars // 2) if n_blue is None else int(n_blue)
         sim_kwargs = {"body": body}
@@ -310,8 +311,14 @@ class Env:
             sim_kwargs["mode"] = mode
             if mutators is not None:
                 sim_kwargs["mutators"] = mutators
+        if arena_path is not None:
+            sim_kwargs["arena_path"] = arena_path
+        if match_length_s != 0.0:
+            sim_kwargs["match_length_s"] = match_length_s
         self.sim = Sim(mesh_dir, n_sims, total_cars, tick_skip, seed, device, **sim_kwargs)
         self.mode = mode
+        self.arena_path = arena_path
+        self.match_length_s = float(match_length_s)
         self.device = self.sim.device
         self.n_sims, self.n_cars, self.n_blue = n_sims, total_cars, blue_cars
         self.n_agents = n_sims * self.n_cars
@@ -323,6 +330,10 @@ class Env:
         self.obs_builder = obs_builder or DefaultObs(max_team_size=max_team, device=self.device)
         if isinstance(self.obs_builder, DefaultObs):
             self.obs_builder._n_blue = blue_cars
+        elif hasattr(self.obs_builder, "base_obs"):
+            self.obs_builder._n_blue = blue_cars
+            if isinstance(self.obs_builder.base_obs, DefaultObs):
+                self.obs_builder.base_obs._n_blue = blue_cars
         self.uses_ext_state = bool(getattr(self.obs_builder, "uses_ext_state", False))
         self.reward_fn = reward_fn or DefaultReward()
         if isinstance(self.reward_fn, DefaultReward):
@@ -354,9 +365,17 @@ class Env:
         """
         if "unused_inputs" not in vars(type(self.obs_builder)):
             return []
-        if isinstance(self.obs_builder, DefaultObs):
+        if isinstance(self.obs_builder, DefaultObs) or hasattr(self.obs_builder, "base_obs"):
             return self.obs_builder.unused_inputs(self.n_cars, self.n_blue)
         return self.obs_builder.unused_inputs(self.n_cars)
+
+    @property
+    def time_remaining(self) -> torch.Tensor | None:
+        return self.sim.time_remaining
+
+    @property
+    def match_ended(self) -> torch.Tensor | None:
+        return self.sim.match_ended
 
     @property
     def can_truncate(self) -> bool:
@@ -437,15 +456,21 @@ class Env:
 
     def step(self, action_idx: torch.Tensor):
         """action_idx: [n_agents] long. Returns obs [A, obs], reward [A], terminal [A], truncated [A], goal [N]."""
-        ctl = self.actions(action_idx).view(self.n_sims, self.n_cars, 8)
+        ctl_raw = self.actions(action_idx)
+        ctl_dim = int(ctl_raw.shape[-1])
+        ctl = ctl_raw.view(self.n_sims, self.n_cars, ctl_dim)
         if self.latency > 0:
-            goal, done = self.sim.transition_latency(self.prev_action, ctl, self.latency, self.max_ticks, self.no_touch_ticks)
+            if ctl_dim == 9 and getattr(self.sim, "_use_item", None) is not None:
+                self.sim._use_item.copy_((ctl[..., 8] > 0.5).to(torch.uint8))
+            goal, done = self.sim.transition_latency(
+                self.prev_action, ctl[..., :8], self.latency, self.max_ticks, self.no_touch_ticks
+            )
         else:
             goal, done = self.sim.transition(ctl, self.max_ticks, self.no_touch_ticks)
         self.elapsed += self.sim.tick_skip
         reward = self._reward(goal)
         # masked_fill_ instead of boolean indexing, which would make the CPU wait for the GPU.
-        self.prev_action.copy_(ctl).masked_fill_((done > 0)[:, None, None], 0.0)
+        self.prev_action.copy_(ctl[..., :8]).masked_fill_((done > 0)[:, None, None], 0.0)
         if self.start_states is not None:
             self._place_starts(done > 0)
         obs_state = self.sim.export_ext() if self.uses_ext_state else self.sim.view()
@@ -456,12 +481,12 @@ class Env:
 
     def final_obs(self, sims: torch.Tensor) -> torch.Tensor:
         """Observations [K * n_cars, obs] of the matches `sims` [K] at the end of the last step, before any reset."""
+        s_std = State.from_tensor(self.sim.final_state.index_select(0, sims), self.n_cars)
         if self.uses_ext_state:
-            s_std = State.from_tensor(self.sim.final_state.index_select(0, sims), self.n_cars)
             k = len(sims)
             c = self.n_cars
             z_car = torch.zeros(k, c, device=self.device)
-            s = StateExt(
+            s: State = StateExt(
                 ball_pos=s_std.ball_pos, ball_vel=s_std.ball_vel, ball_ang=s_std.ball_ang,
                 car_pos=s_std.car_pos, car_vel=s_std.car_vel, car_ang=s_std.car_ang,
                 car_forward=s_std.car_forward, car_up=s_std.car_up,
@@ -473,6 +498,15 @@ class Env:
                 world_contact=z_car, world_contact_normal=torch.zeros(k, c, 3, device=self.device),
                 wheel_contacts_mask=z_car, flip_rel_torque=torch.zeros(k, c, 2, device=self.device),
                 last_jump=z_car, pad_cooldowns=(1.0 - s_std.pads) * 10.0)
-            return self.obs_builder(s, self.sim.controls.index_select(0, sims))
-        s = State.from_tensor(self.sim.final_state.index_select(0, sims), self.n_cars)
+        else:
+            s = s_std
+        for attr in (
+            "tiles", "ball_charge", "target_team",
+            "powerup", "powerup_timer", "powerup_active",
+            "time_remaining", "blue_score", "orange_score",
+            "is_overtime", "match_ended",
+        ):
+            t = getattr(self.sim, attr, None)
+            if t is not None:
+                setattr(s, attr, t.index_select(0, sims))
         return self.obs_builder(s, self.sim.controls.index_select(0, sims))

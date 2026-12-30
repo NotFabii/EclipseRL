@@ -15,17 +15,18 @@ physics, observations, rewards, policy inference, and PPO updates on CUDA so no 
 One consumer GPU is enough for full multi-agent training — and the same script scales across multi-GPU machines and
 clusters over NCCL.
 
-- **All 6 Rocket League modes + Mutators on GPU:** `soccar`, `heatseeker`, `hoops`, `snowday`, `dropshot` (140 destructible hex tiles + ball charge), and `rumble` (all 11 powerups), plus configurable physics `Mutators`.
-- **Blazing fast:** **20.08M** arena ticks/s in 1v1 on an RTX 4060 (~167,000x real time), **1.59M** training agent steps/s end-to-end on one RTX 4060, and up to **7.99M** steps/s on 2x RTX 5090.
+- **All 6 Rocket League modes, Custom Maps & Match Clock on GPU:** `soccar`, `heatseeker`, `hoops`, `snowday`, `dropshot` (140 destructible hex tiles + ball charge), `rumble` (all 11 powerups), arbitrary `.cmf` + `arena.json` [custom/Workshop maps](docs/custom-maps.md), optional 5-minute match clock with 0-second keep-up & sudden-death overtime (`match_length_s`), and configurable physics `Mutators`.
+- **Blazing fast (+ 3x faster CUDA builds):** **20.08M** arena ticks/s in 1v1 on an RTX 4060 (~167,000x real time), **1.59M** training agent steps/s end-to-end on one RTX 4060, up to **7.99M** steps/s on 2x RTX 5090, and **~3x faster** clean `nvcc` compile times in v3.1.
 - **Fused v3 CUDA kernels:** deterministic zero-atomic kernels for `PPO` loss, action sampling, `RMSNorm`, **`FusedExtObs` (~9x faster)**, and 14-term **`ConfigurableReward` (>100x faster)**, plus optional **`FP8Linear`** on RTX 40/50 & Hopper/Blackwell.
-- **Measured against the real game:** [306 Soccar scenes](docs/accuracy.md) plus [extra-mode 120 Hz & SSL matches](docs/extra-modes.md) recorded in Rocket League — median error under **1 uu** after a full second in Soccar, Hoops (`0.67 uu`), and Dropshot (`0.49 uu`), including 4-wheel flip resets and all six hitboxes.
-- **Offline Web Control Panel (`eclipse-ui`):** zero-dependency local dashboard with live KPIs & charts, on-the-fly hyperparameter & reward tuning without restarting, live VRAM/parameter estimator, 60 FPS 3D arena viewer across all 6 modes, Bradley-Terry Elo league table, and 1-click RLBot v5 `.zip` export.
-- **Search, Eval, Pre-Tuned Starter Bot & Hackable PyTorch:** GPU `BatchedLookaheadSearch` (~9–11 ms on RTX 4060), automated `EvalHarness`, `ReplayStartPool`, `GRUActorCritic`, `MultiDiscrete`/`Continuous`/`Rumble` action parsers, a ready-to-run [pre-tuned starter bot](docs/starter-bot.md), and plain PyTorch tensors you can swap or build your own algorithm on.
-- **Reproducible & Battle-Tested:** bit-identical physics runs on the same GPU/build, 325+ automated tests, and direct [RLBot v5 export](docs/rlbot.md).
+- **Measured against the real game:** [306 Soccar scenes](docs/accuracy.md) plus a permanent **78-clip 120 Hz extra-mode accuracy regression suite** (`tests/test_extra_modes_accuracy.py`) covering Hoops (`0.41 uu` SSL median), Dropshot (`0.32 uu` SSL median), Snow Day, Heatseeker, and all 11 Rumble powerups — including 4-wheel flip resets and all six hitboxes.
+- **Offline Web Control Panel (`eclipse-ui`) with Live 3D Training Stream:** zero-dependency local dashboard with live KPIs & charts, on-the-fly hyperparameter & reward tuning without restarting, live VRAM/parameter estimator, **Live Training 3D Stream** (real-time SSE arena-0 view directly from active training runs) + Checkpoint Playback across all 6 modes & custom maps, Bradley-Terry Elo league table, and 1-click RLBot v5 `.zip` export.
+- **Mode-Specific RL, Behavioral Cloning & Full Pure-NumPy RLBot v5 Export:** `ModeObs` / `make_mode_preset` + dedicated rewards for every extra mode (`examples/starter_bot.py --mode ...`), supervised [`BehavioralCloning` + frozen `BCAnchor` KL regularization](docs/bc.md), GPU `BatchedLookaheadSearch`, `EvalHarness`, `ReplayStartPool`, and **zero-PyTorch pure-NumPy [RLBot v5 export](docs/rlbot.md)** supporting `ActorCritic`, `GRUActorCritic`, `FrameStackObs`, `ModeObs`, `RumbleAction` (`use_item`), `MultiDiscreteAction`, and `ContinuousAction`.
+- **1-Click Cloud Training & Battle-Tested:** prebuilt PyPI/Release wheels, [Google Colab notebook & RunPod/Vast.ai startup](docs/cloud-training.md), bit-identical physics runs on the same GPU/build, and 450+ automated tests.
 
 **[Documentation](docs/README.md):** [Getting started](docs/getting-started.md) · [Starter bot](docs/starter-bot.md) · [Simulator](docs/simulator.md) ·
-[Extra modes & mutators](docs/extra-modes.md) · [Web Control Panel](docs/control-panel.md) · [Training](docs/training.md) ·
-[Real-game accuracy](docs/accuracy.md) · [RLBot v5](docs/rlbot.md) · [Multi-GPU & clusters](docs/multi-gpu.md)
+[Extra modes & mutators](docs/extra-modes.md) · [Custom maps & clock](docs/custom-maps.md) · [Behavioral cloning](docs/bc.md) ·
+[Web Control Panel](docs/control-panel.md) · [Training](docs/training.md) · [Real-game accuracy](docs/accuracy.md) ·
+[RLBot v5](docs/rlbot.md) · [Cloud training](docs/cloud-training.md) · [Multi-GPU & clusters](docs/multi-gpu.md)
 
 ---
 
@@ -203,13 +204,14 @@ info = ppo.train_iteration()
 
 | Category | Built-in Components |
 |---|---|
-| **Observations** | `DefaultObs` (fused CUDA), `ExtObs` / **`FusedExtObs`** (~9x faster CUDA), `FrameStackObs` |
+| **Observations** | `DefaultObs` (fused CUDA), `ExtObs` / **`FusedExtObs`** (~9x faster CUDA), `FrameStackObs`, **`ModeObs`** (all 6 modes) |
 | **Actions** | `LookupTableAction` (90-entry), **`MultiDiscreteAction`** (21 logits -> 8 controls), **`ContinuousAction`**, **`RumbleAction`** (+ `use_item`), roof-safe `mask_actions` |
-| **Rewards** | `DefaultReward` (fused CUDA), **`ConfigurableReward` + `RewardWeights`** (14 RL terms + `team_spirit` + `zero_sum` in 1 CUDA kernel) |
+| **Rewards** | `DefaultReward` (fused CUDA), **`ConfigurableReward` + `RewardWeights`** (14 RL terms + `team_spirit` + `zero_sum` in 1 CUDA kernel), **`DropshotReward` / `HoopsReward` / `RumbleReward` / `HeatseekerReward` / `SnowdayReward`** + `make_mode_preset` |
+| **Pretraining & Anchoring** | **`ReplayDataset`** (`.npz`/`.jsonl`/dicts), **`BehavioralCloning`** (AdamW/Muon + AMP), frozen **`BCAnchor`** & `bc_kl_loss` (`bc_anchor_path`, `bc_kl_coef`) |
 | **Architectures** | MLP, **Residual SwiGLU**, fused CUDA **RMSNorm** / LayerNorm, **Entity Attention** (`L=8`), **`GRUActorCritic`**, optional **`FP8Linear`** (`torch._scaled_mm`, `--fp8`) |
 | **Optimizers & RL** | AdamW, **`MuonWithAuxAdam`** (5-step BF16 Newton-Schulz), dual-stream `play_ahead`, adaptive `target_entropy`, cosine LR, `ema_decay`, `bootstrap_time_limit` |
 | **Starts & Opponents** | `Starts` (`air`, `wall`, `shot`, `save`, `dribble`, `random`), **`ReplayStartPool`** (GPU replay snapshots), **`OpponentPool`** (PFSP), **`EvalHarness`** (Bradley-Terry Elo) |
-| **Search & Deployment** | GPU **`BatchedLookaheadSearch`** (PUCT / Gumbel lookahead), pure-NumPy **RLBot v5 export** (`export_rlbot`) |
+| **Search & Deployment** | GPU **`BatchedLookaheadSearch`** (PUCT / Gumbel lookahead), full pure-NumPy **RLBot v5 export** (`export_rlbot` for MLP/GRU/FrameStack/ModeObs/Rumble/MultiDiscrete/Continuous) |
 
 The defaults in `examples/train.py` are intentionally a clean baseline to build on. If you want a pre-tuned
 out-of-the-box training recipe with anti-plateau PBRS shaping, `Starts`, PFSP `OpponentPool`, cosine LR, and
@@ -355,7 +357,8 @@ in Unreal units (a car is ~118 uu long):
 
 EclipseRL began as a CUDA port of [RocketSim](https://github.com/ZealanL/RocketSim) and incorporates mechanics and
 constants documented in RocketGPU (such as wheel-ball contacts for flip resets). All six hitboxes have their own
-wheels, inertia, and steering curves. **Not included:** match clock and overtime.
+wheels, inertia, and steering curves, and an optional match clock with 0-second keep-up and sudden-death overtime can
+be enabled per simulation via `match_length_s`.
 
 ---
 
@@ -397,12 +400,21 @@ eclipse_rl/    Python package: simulator bindings, env, PPO, Muon, FP8, search, 
 sim/           CUDA physics core (all 6 modes + mutators), host arena loader, and fused C/CUDA kernels
 examples/      train.py, starter_bot.py, render.py
 tools/         benchmark.py, evaluate.py, export_rlbot.py, parity harness against RocketSim
-tests/         325+ pytest tests (set ECLIPSE_MESHES to run GPU simulator & accuracy suites)
+tests/         450+ pytest tests (set ECLIPSE_MESHES to run GPU simulator & 120 Hz accuracy suites)
 ```
 
 ---
 
 ## Release history
+
+### Version 3.1
+
+- **Mode-Specific RL & Starter Presets (`eclipse_rl/modes_rl.py`):** team-symmetric, CUDA-graph-recordable `ModeObs`, dedicated rewards (`DropshotReward`, `HoopsReward`, `RumbleReward`, `HeatseekerReward`, `SnowdayReward`), `make_mode_preset()`, native 9-channel `RumbleAction` support in `Env.step()`, and `examples/starter_bot.py --mode <mode>` across all 6 modes.
+- **Full Pure-NumPy RLBot v5 Export:** zero-PyTorch runtime inference for `GRUActorCritic` (with automatic hidden-state resets), `FrameStackObs`, `ModeObs`, `RumbleAction` (wiring `use_item` directly to RLBot `ControllerState`), `MultiDiscreteAction`, and `ContinuousAction` (`<1e-4` float parity vs PyTorch).
+- **Custom & Non-Standard Maps + Match Clock & Overtime:** `mode="custom"` / `arena_path` loads arbitrary `.cmf` folders with optional `arena.json` (bounds, gravity, multi-box goals, spawns, boost pads), and optional `match_length_s` adds GPU regulation countdown, 0-second airborne keep-up, and sudden-death golden-goal overtime.
+- **Behavioral Cloning & Frozen KL Anchor (`eclipse_rl/bc.py`):** `ReplayDataset` (`.npz`/`.jsonl`/dicts + raw control mapping + GPU preloading + symmetry hook), `BehavioralCloning` (AdamW/Muon, BF16/FP16 AMP, `PPO.load()`-compatible checkpoints), and `BCAnchor` / `bc_kl_loss` wired directly into `PPOConfig` (`bc_anchor_path`, `bc_kl_coef`) and `examples/train.py`.
+- **Live 3D Training Stream & v3.1 Control Panel:** throttled lock-safe `LiveBridge.publish_frame`, `/api/runs/{id}/live3d` SSE streaming, Live Training vs Checkpoint Playback switch in the 3D Arena Viewer, and v3.1 Launch UI controls (`custom` arena, match clock, `--mode-obs`, `starter_bot.py` presets, BC anchor).
+- **~3x Faster CUDA Builds, Cloud Training & Permanent Extra-Mode Accuracy Suite:** `__noinline__` CUDA kernel refactoring cuts clean `nvcc` compile time **3.19x** with zero runtime slowdown; adds 1-click [Google Colab notebook](notebooks/EclipseRL_Colab.ipynb), [RunPod/Vast.ai startup](deploy/runpod_start.sh), PyPI OIDC publish workflow, and a permanent 78-clip 120 Hz extra-mode regression suite (`tests/test_extra_modes_accuracy.py`).
 
 ### Version 3.0
 

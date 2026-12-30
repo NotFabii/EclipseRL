@@ -66,8 +66,8 @@ MSE / NLL (continuous).
 
 ```py
 import torch
-from eclipse_rl import ActorCritic, LookupTableAction
-from eclipse_rl.bc import BCConfig, BehavioralCloning, ReplayDataset
+from eclipse_rl import BCConfig, BehavioralCloning, LookupTableAction, ReplayDataset
+from eclipse_rl.ppo import ActorCritic
 
 # Load replay data (.npz or .jsonl) and pre-stage on GPU
 dataset = ReplayDataset.from_npz("replays.npz", device="cuda")
@@ -86,14 +86,14 @@ cfg = BCConfig(
     epochs=20,
     batch_size=4096,
     lr=1e-3,
-    min_lr=1e-4,
+    lr_end=1e-4,
     optimizer="adamw",      # or "muon"
     label_smoothing=0.02,
     max_grad_norm=1.0,
-    use_amp=True,
+    amp="bf16",
 )
 
-trainer = BehavioralCloning(model, cfg, action_parser=LookupTableAction("cuda"))
+trainer = BehavioralCloning(model, action_parser=LookupTableAction("cuda"), cfg=cfg)
 history = trainer.fit(train_ds, val_ds)
 print(f"Final val top-1 accuracy: {history[-1]['val_top1']:.2%}")
 

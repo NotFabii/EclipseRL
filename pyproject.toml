@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eclipse-rl"
-version = "3.0.1"
+version = "3.1.0"
 description = "GPU-native Rocket League simulator (all 6 modes), fused CUDA training kernels, and live 3D web control panel"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -14,18 +14,30 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from eclipse_rl import Env, ExtObs, OpponentPool, PPO, PPOConfig, Starts, TrainLog, find_sims, init_distributed  # noqa: E402
-from eclipse_rl.ui.live_bridge import LiveBridge  # noqa: E402
+from eclipse_rl import (  # noqa: E402
+    Env, ExtObs, OpponentPool, PPO, PPOConfig, Starts, TrainLog, find_sims, init_distributed, make_mode_preset,
+)
+from eclipse_rl.ui.live_bridge import LiveBridge, state_to_arena_frame  # noqa: E402
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--meshes", required=True, help="folder with the dumped Soccar collision meshes (.cmf)")
+    ap.add_argument("--meshes", default="", help="folder with the dumped Soccar collision meshes (.cmf)")
     ap.add_argument("--sims", default="2048", help="matches per mode (and GPU), or 'auto' to measure the fastest number")
     ap.add_argument("--modes", default="1", help="team sizes, e.g. 1 or 1,2,3 (one env per mode, trained together)")
     ap.add_argument("--mode", default="soccar",
-                    choices=["soccar", "heatseeker", "hoops", "snowday", "dropshot", "rumble"],
+                    choices=["soccar", "heatseeker", "hoops", "snowday", "dropshot", "rumble", "custom"],
                     help="game mode to simulate (default: soccar)")
+    ap.add_argument("--arena", default=None,
+                    help="custom map folder containing .cmf collision meshes (and optional arena.json)")
+    ap.add_argument("--match-length", type=float, default=0.0,
+                    help="optional match clock length in seconds (0 = disabled, e.g. 300 for 5-min match + OT)")
+    ap.add_argument("--mode-obs", action="store_true",
+                    help="use mode-specific ModeObs, mode reward, and RumbleAction (when --mode rumble)")
+    ap.add_argument("--bc-anchor", default=None,
+                    help="path to a BC/PPO checkpoint for frozen KL-anchor regularization during PPO fine-tuning")
+    ap.add_argument("--bc-kl-coef", type=float, default=0.0,
+                    help="weight of KL(pi_current || pi_anchor) regularization when --bc-anchor is set")
     ap.add_argument("--tick-skip", type=int, default=8)
     ap.add_argument("--batch", type=int, default=100_000)
     ap.add_argument("--minibatch", type=int, default=12_500, help="samples per gradient step")
@@ -66,6 +78,8 @@ def main():
     ap.add_argument("--live-bridge", action="store_true",
                     help="emit live metrics/arena snapshots and poll live_tune.json for the EclipseRL Control Panel")
     args = ap.parse_args()
+    if not args.meshes and not args.arena and args.mode not in ("hoops", "dropshot"):
+        ap.error("--meshes is required unless --arena is set or using procedural hoops/dropshot")
     if args.sims != "auto" and not args.sims.isdigit():
         ap.error("--sims must be a number or 'auto'")
     try:
@@ -83,13 +97,40 @@ def main():
                     optimizer=args.optimizer, muon_lr=args.muon_lr, target_entropy=args.target_entropy,
                     mask_actions=args.mask_actions, play_ahead=args.play_ahead, fp8=args.fp8,
                     lr_end=args.lr_end, ent_coef_end=args.ent_end,
-                    schedule_steps=args.schedule_steps, ema_decay=args.ema)
+                    schedule_steps=args.schedule_steps, ema_decay=args.ema,
+                    bc_anchor_path=args.bc_anchor, bc_kl_coef=args.bc_kl_coef)
 
     def make_envs(n_sims):
-        return [Env(args.meshes, n_sims, team_size=m, tick_skip=args.tick_skip, no_touch_seconds=args.no_touch,
-                    seed=args.seed + 1000 * m + 100_003 * dist.rank, starts=starts,
-                    obs_builder=ExtObs() if args.ext_obs else None, latency=args.latency,
-                    mode=args.mode) for m in modes]
+        built = []
+        for m in modes:
+            base_obs = ExtObs() if args.ext_obs else None
+            obs_builder = base_obs
+            action_parser = None
+            reward_fn = None
+            if args.mode_obs:
+                preset = make_mode_preset(
+                    args.mode,
+                    base_obs=base_obs,
+                    max_team_size=max(3, m),
+                    tick_skip=args.tick_skip,
+                )
+                obs_builder = preset.obs
+                action_parser = preset.action_parser
+                reward_fn = preset.reward
+            built.append(Env(
+                args.meshes, n_sims, team_size=m, tick_skip=args.tick_skip,
+                no_touch_seconds=args.no_touch,
+                seed=args.seed + 1000 * m + 100_003 * dist.rank,
+                starts=starts,
+                obs_builder=obs_builder,
+                action_parser=action_parser,
+                reward_fn=reward_fn,
+                latency=args.latency,
+                mode=args.mode,
+                arena_path=args.arena,
+                match_length_s=args.match_length,
+            ))
+        return built
 
     if args.sims == "auto":
         report = (lambda n, sps: print(f"{n:6d} matches per mode: {sps:>9,.0f} steps/s", flush=True)) if dist.is_main else None
@@ -105,12 +146,31 @@ def main():
 
     bridge = None
     bridge_dir = os.environ.get("ECLIPSE_LIVE_BRIDGE_DIR") or (args.out if args.live_bridge else None)
+    t_bridge0 = time.monotonic()
+
+    def _publish_live_frame(env, *, force: bool = False):
+        if bridge is None:
+            return
+        if not force and not bridge.should_publish_frame():
+            return
+        st = env.sim.view()
+        b_sc = int(st.blue_score[0].item()) if st.blue_score is not None else 0
+        o_sc = int(st.orange_score[0].item()) if st.orange_score is not None else 0
+        frame = state_to_arena_frame(
+            st, mode=args.mode, score=(b_sc, o_sc),
+            t=time.monotonic() - t_bridge0, arena_idx=0,
+        )
+        frame["step"] = int(ppo.total_steps)
+        bridge.publish_frame(frame, force=force)
+
     if dist.is_main:
         log = TrainLog(args.out, ppo.iteration, args.tensorboard)
         if bridge_dir:
             bridge = LiveBridge(bridge_dir)
             bridge.set_status("running", mode=args.mode, steps=ppo.total_steps)
             bridge.emit_arena_from_state(envs[0].sim.view(), mode=args.mode, score=(0, 0), arena_idx=0, force=True)
+            _publish_live_frame(envs[0], force=True)
+            ppo._on_rollout_step = _publish_live_frame
         print(f"mode {args.mode}, team sizes {modes} with {sims} matches each, {dist.world_size} GPU(s) with "
               f"{sum(e.n_agents for e in envs)} agents each, horizon {ppo.horizon}, "
               f"params {sum(p.numel() for p in ppo.net.parameters()):,}")
@@ -144,12 +204,14 @@ def main():
                         "ent_coef": float(ppo.cfg.ent_coef),
                     })
                     bridge.emit_arena_from_state(envs[0].sim.view(), mode=args.mode, score=(0, 0), arena_idx=0)
+                    _publish_live_frame(envs[0])
                 old = f"old {info['old_goals_for']}:{info['old_goals_against']}  " if pool else ""
+                bckl = f"bckl {info['bc_kl']:.4f}  " if "bc_kl" in info else ""
                 parts = " ".join(f"{k[13:]} {v:.0%}" for k, v in info.items() if k.startswith("reward_share/"))
                 parts = f"[{parts}]  " if parts else ""
                 print(f"it {ppo.iteration:6d}  steps {info['steps']:>12,}  sps {info['sps']:>9,.0f}  "
                       f"rew {info['reward']:+.4f}  goals {info['goals']:5d}  touches {info['touches']:7.0f}  "
-                      f"ent {info['entropy']:.3f}  vloss {info['value_loss']:.3f}  clip {info['clip_frac']:.3f}  {old}"
+                      f"ent {info['entropy']:.3f}  vloss {info['value_loss']:.3f}  clip {info['clip_frac']:.3f}  {bckl}{old}"
                       f"{parts}[collect {info['collect_s']:.2f}s update {info['update_s']:.2f}s]", flush=True)
             if ppo.iteration % args.save_every == 0:
                 ppo.save(os.path.join(args.out, f"ckpt_{ppo.iteration}.pt"))

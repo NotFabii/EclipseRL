@@ -64,6 +64,8 @@ class PPOConfig:
     use_amp: bool = True               # BF16 autocast on Ampere/Ada/Blackwell Tensor Cores
     fused_loss: bool = True            # single-pass CUDA PPO loss + sampling kernels when available
     fp8: bool = False                  # replace qualifying hidden Linear layers with FP8Linear (SM >= 89)
+    bc_anchor_path: str | None = None  # optional BC/PPO checkpoint path for frozen KL-anchor regularization
+    bc_kl_coef: float = 0.0            # weight of KL(pi_current || pi_anchor) added to PPO loss (0 = off)
 
 
 class _FusedRMSNormFn(torch.autograd.Function):
@@ -578,6 +580,17 @@ class PPO:
             mask_actions=cfg.mask_actions,
         ).to(self.device)
         self.net.skip_inputs(set.intersection(*(set(getattr(e, "unused_inputs", ())) for e in envs)))
+        self.bc_anchor = None
+        if cfg.bc_anchor_path and cfg.bc_kl_coef > 0.0:
+            from .bc import BCAnchor
+            self.bc_anchor = BCAnchor.from_checkpoint(
+                cfg.bc_anchor_path,
+                self.net,
+                device=self.device,
+                action_parser=envs[0].actions,
+            )
+            if isinstance(self.bc_anchor.model, ActorCritic):
+                self.bc_anchor.model.inputs = self.net.inputs
         if cfg.fp8:
             from .fp8 import convert_to_fp8
             convert_to_fp8(self.net)
@@ -622,7 +635,7 @@ class PPO:
             raise ValueError(f"Unknown optimizer {cfg.optimizer!r}; expected 'adam' or 'muon'")
 
         self.amp_enabled = bool(cfg.use_amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported())
-        self._fused = bool(cfg.fused_loss and cuda and has_fused_ppo())
+        self._fused = bool(cfg.fused_loss and cuda and has_fused_ppo() and self.bc_anchor is None)
         self.ret_std = RunningStd(self.device)
         self.obs = [e.reset().clone() for e in envs]    # all agents, overwritten in every step
         # With opponents: per env the agents that learn, the agents played by the old version, and how many matches those
@@ -669,6 +682,9 @@ class PPO:
         self._idx = torch.zeros(max_mb, dtype=torch.long, device=dev)
         self._perm = torch.empty(n, dtype=torch.long, device=dev)
         self._losses = torch.zeros(4, device=dev)
+        self._bc_kl_coef = torch.tensor(float(cfg.bc_kl_coef), device=dev) if self.bc_anchor is not None else None
+        self._bc_kl_loss = torch.zeros((), device=dev) if self.bc_anchor is not None else None
+        self._on_rollout_step = None
         if self._fused:
             max_chunk = min(max_mb, self.MICRO_BATCH)
             logit_dtype = torch.bfloat16 if self.amp_enabled else torch.float32
@@ -814,6 +830,8 @@ class PPO:
                     self._run_step(k, gamma, key, slot)
                     env.elapsed = ticks + env.sim.tick_skip         # a replay does not run the Python code of step()
                     env.term_names = self._names.setdefault((k, key), getattr(env, "term_names", ()))
+                if k == 0 and self._on_rollout_step is not None:
+                    self._on_rollout_step(env)
             names[k] = getattr(env, "term_names", ())
             bufs[k]["val"][T].copy_(self._values(self.obs[k][self._split[k][0]] if self._split[k] else self.obs[k]))
         return names
@@ -903,10 +921,18 @@ class PPO:
                 ratio = (logp - logp_old).exp()
                 pg = -torch.min(ratio * adv, ratio.clamp(1.0 - clip, 1.0 + clip) * adv).mean()
                 vloss = F.mse_loss(val, ret)
-                ((pg + vf_coef * vloss - ent_coef * entropy) * scale).backward()
+                total_loss = pg + vf_coef * vloss - ent_coef * entropy
+                bc_kl = None
+                if self.bc_anchor is not None:
+                    obs_anchor = obs if obs.dtype == torch.float32 else obs.float()
+                    bc_kl = self.bc_anchor.kl_loss(obs_anchor, logits)
+                    total_loss = total_loss + self._bc_kl_coef * bc_kl
+                (total_loss * scale).backward()
                 with torch.no_grad():
                     clipped = ((ratio - 1.0).abs() > clip).to(torch.float32).mean()
                     self._losses += torch.stack((pg, vloss, entropy, clipped)) * scale
+                    if bc_kl is not None:
+                        self._bc_kl_loss += bc_kl.detach() * scale
         if do_opt:
             self._optimize()
 
@@ -971,6 +997,9 @@ class PPO:
         adv_std = ((s2 - s1 * s1 / n_all).clamp_min(0.0) / (n_all - 1)).sqrt()
         adv.copy_((adv64 - s1 / n_all) / (adv_std + 1e-8))
         self._losses.zero_()
+        if self.bc_anchor is not None:
+            self._bc_kl_coef.fill_(float(cfg.bc_kl_coef))
+            self._bc_kl_loss.zero_()
         n_mb = 0
         fuse_opt = not self.dist.enabled
         for _ in range(cfg.epochs):
@@ -988,7 +1017,10 @@ class PPO:
     def _update_finalize(self, n_mb: int) -> dict:
         vals = self.dist.mean_(self._losses / max(n_mb, 1)).tolist()
         self._adapt_entropy(vals[2])
-        return {"policy_loss": vals[0], "value_loss": vals[1], "entropy": vals[2], "clip_frac": vals[3]}
+        out = {"policy_loss": vals[0], "value_loss": vals[1], "entropy": vals[2], "clip_frac": vals[3]}
+        if self.bc_anchor is not None:
+            out["bc_kl"] = float(self.dist.mean_(self._bc_kl_loss / max(n_mb, 1)).item())
+        return out
 
     def update(self, slot: int = 0) -> dict:
         """Improves the network with the samples of the last collect()."""
