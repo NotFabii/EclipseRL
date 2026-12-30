@@ -26,7 +26,7 @@ def test_bc_checkpoint_and_rlbot_export_embed_provenance(tmp_path: Path):
     acts = torch.randint(0, 90, (32,))
     ds = ReplayDataset.from_dict({"obs": obs, "actions": acts})
     model = ActorCritic(165, 90, hidden=(32,))
-    bc = BehavioralCloning(model, action_parser=LookupTableAction(), cfg=BCConfig(epochs=1, batch_size=16, amp="none"))
+    bc = BehavioralCloning(model, action_parser=LookupTableAction(device="cpu"), cfg=BCConfig(epochs=1, batch_size=16, amp="none"))
     bc.fit(ds)
     ckpt = tmp_path / "bc.pt"
     bc.save_checkpoint(str(ckpt))
