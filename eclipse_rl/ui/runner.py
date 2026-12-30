@@ -216,6 +216,8 @@ def estimate_config(cfg: dict[str, Any], default_meshes: str = "") -> dict[str, 
     mode_obs = bool(cfg.get("mode_obs", False))
     bc_anchor = str(cfg.get("bc_anchor") or "").strip()
     bc_kl_coef = _parse_positive_float(cfg.get("bc_kl_coef"))
+    reward_recipe = str(cfg.get("reward_recipe") or "").strip()
+    state_recipe = str(cfg.get("state_recipe") or "").strip()
 
     warnings: list[str] = []
     if mode not in ALL_MODES:
@@ -363,6 +365,10 @@ def estimate_config(cfg: dict[str, Any], default_meshes: str = "") -> dict[str, 
     starts_str = _format_starts(cfg.get("starts"))
     if starts_str:
         cmd += ["--starts", starts_str]
+    if reward_recipe:
+        cmd += ["--reward-recipe", reward_recipe]
+    if state_recipe:
+        cmd += ["--state-recipe", state_recipe]
 
     cli_command = " ".join(
         f'"{tok}"' if (" " in tok and not tok.startswith('"')) else tok
@@ -1472,6 +1478,14 @@ class RunManager:
             bc_kl_coef = _parse_positive_float(config.get("bc_kl_coef"))
             if bc_kl_coef is not None and bc_kl_coef > 0.0:
                 add("--bc-kl-coef", _format_num(bc_kl_coef), always_emit=True)
+
+        reward_recipe = str(config.get("reward_recipe") or "").strip()
+        if reward_recipe:
+            add("--reward-recipe", reward_recipe, always_emit=True)
+
+        state_recipe = str(config.get("state_recipe") or "").strip()
+        if state_recipe:
+            add("--state-recipe", state_recipe, always_emit=True)
 
         if script_kind != "starter_bot":
             add("--live-bridge", True, is_bool=True)

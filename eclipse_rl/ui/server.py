@@ -24,6 +24,13 @@ from .runner import (
     estimate_config,
     get_gpu_stats,
 )
+from .studio import (
+    StudioStore,
+    generate_reward_code,
+    generate_state_code,
+    sample_state_recipe,
+    test_reward_recipe,
+)
 
 _STATIC_DEFAULT = Path(__file__).resolve().parent / "static"
 
@@ -60,6 +67,7 @@ class ControlPanelApp:
         self.runs = RunManager(self.runs_dir, default_meshes=self.default_meshes, train_script=train_script)
         self.preview = PreviewManager(default_meshes=self.default_meshes)
         self.benchmark = BenchmarkManager(default_meshes=self.default_meshes)
+        self.studio = StudioStore(self.runs_dir)
         self.shutdown_event = threading.Event()
 
     def close(self) -> None:
@@ -108,7 +116,7 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ helpers
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Cache-Control")
 
     def _send_json(self, payload: Any, status: int = 200) -> None:
@@ -209,6 +217,18 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
                 self._send_json(self.app.benchmark.status())
                 return
 
+            if path == "/api/studio/catalog":
+                self._send_json(self.app.studio.get_catalog())
+                return
+
+            if path == "/api/studio/rewards/pool":
+                self._send_json({"presets": self.app.studio.list_reward_presets()})
+                return
+
+            if path == "/api/studio/states/pool":
+                self._send_json({"presets": self.app.studio.list_state_presets()})
+                return
+
             if path.startswith("/api/runs/"):
                 rest = path[len("/api/runs/"):].split("/")
                 if len(rest) == 2:
@@ -294,6 +314,52 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
                 self._send_json(self.app.benchmark.start(body))
                 return
 
+            if path == "/api/studio/rewards/pool":
+                recipe = body.get("recipe") if isinstance(body.get("recipe"), dict) else body
+                preset = self.app.studio.save_reward_preset(recipe)
+                self._send_json({"ok": True, "preset": preset})
+                return
+
+            if path == "/api/studio/rewards/test":
+                recipe = body.get("recipe") if isinstance(body.get("recipe"), dict) else body
+                scenario_id = str(body.get("scenario_id") or "shot_and_goal")
+                team_size = int(body.get("team_size", 2) or 2)
+                self._send_json(test_reward_recipe(recipe, scenario_id=scenario_id, team_size=team_size))
+                return
+
+            if path == "/api/studio/rewards/codegen":
+                recipe = body.get("recipe") if isinstance(body.get("recipe"), dict) else body
+                code = generate_reward_code(recipe)
+                self._send_json({"ok": True, "code": code, "valid_syntax": True})
+                return
+
+            if path == "/api/studio/states/pool":
+                recipe = body.get("recipe") if isinstance(body.get("recipe"), dict) else body
+                preset = self.app.studio.save_state_preset(recipe)
+                self._send_json({"ok": True, "preset": preset})
+                return
+
+            if path == "/api/studio/states/sample":
+                recipe = body.get("recipe") if isinstance(body.get("recipe"), dict) else body
+                count = int(body.get("count", 10) or 10)
+                team_size = body.get("team_size")
+                seed = body.get("seed")
+                self._send_json(sample_state_recipe(recipe, count=count, team_size=team_size, seed=seed))
+                return
+
+            if path == "/api/studio/states/codegen":
+                recipe = body.get("recipe") if isinstance(body.get("recipe"), dict) else body
+                code = generate_state_code(recipe)
+                self._send_json({"ok": True, "code": code, "valid_syntax": True})
+                return
+
+            if path == "/api/studio/export_recipe":
+                kind = str(body.get("kind") or "")
+                name = body.get("name")
+                recipe = body.get("recipe") if isinstance(body.get("recipe"), dict) else body
+                self._send_json(self.app.studio.export_recipe(kind=kind, name=name, recipe=recipe))
+                return
+
             if path.startswith("/api/runs/"):
                 rest = path[len("/api/runs/"):].split("/")
                 if len(rest) == 2:
@@ -321,6 +387,35 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
                         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                             pass
                         return
+
+            self._send_error_json(404, f"Unknown API endpoint: {path}")
+        except FileNotFoundError as exc:
+            self._send_error_json(404, str(exc))
+        except ValueError as exc:
+            self._send_error_json(400, str(exc))
+        except Exception as exc:
+            self._send_error_json(500, str(exc))
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+
+        try:
+            if path.startswith("/api/studio/rewards/pool/"):
+                preset_id = urllib.parse.unquote(path[len("/api/studio/rewards/pool/"):]).strip("/")
+                if not preset_id or "/" in preset_id:
+                    raise ValueError(f"Invalid preset id: {preset_id!r}")
+                deleted = self.app.studio.delete_reward_preset(preset_id)
+                self._send_json({"ok": True, "deleted": deleted})
+                return
+
+            if path.startswith("/api/studio/states/pool/"):
+                preset_id = urllib.parse.unquote(path[len("/api/studio/states/pool/"):]).strip("/")
+                if not preset_id or "/" in preset_id:
+                    raise ValueError(f"Invalid preset id: {preset_id!r}")
+                deleted = self.app.studio.delete_state_preset(preset_id)
+                self._send_json({"ok": True, "deleted": deleted})
+                return
 
             self._send_error_json(404, f"Unknown API endpoint: {path}")
         except FileNotFoundError as exc:
