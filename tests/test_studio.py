@@ -559,3 +559,72 @@ def test_runner_reward_and_state_recipe_flags(tmp_path: Path):
     est = estimate_config(cfg, default_meshes="C:/meshes")
     assert f"--reward-recipe {cfg['reward_recipe']}" in est["cli_command"]
     assert f"--state-recipe {cfg['state_recipe']}" in est["cli_command"]
+
+
+# --------------------------------------------------------------------------- 8. train.py --reward-recipe / --state-recipe round-trip
+def test_train_cli_recipe_parsing_and_cpu_roundtrip(tmp_path: Path):
+    import importlib.util
+    from eclipse_rl.ui.studio import build_state_setter_from_recipe, load_recipe_json
+
+    store = StudioStore(tmp_path / "runs")
+    reward_preset = BUILTIN_REWARD_PRESETS[0]
+    state_preset = BUILTIN_STATE_PRESETS[1]  # mixed starts preset (non-kickoff)
+
+    exp_r = store.export_recipe("reward", "cli_test_reward", reward_preset)
+    exp_s = store.export_recipe("state", "cli_test_state", state_preset)
+
+    train_path = Path(__file__).resolve().parents[1] / "examples" / "train.py"
+    spec = importlib.util.spec_from_file_location("eclipse_train_cli_test", str(train_path))
+    assert spec is not None and spec.loader is not None
+    train_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_mod)
+
+    args = train_mod.build_arg_parser().parse_args([
+        "--meshes", "C:/meshes",
+        "--reward-recipe", exp_r["path"],
+        "--state-recipe", exp_s["path"],
+    ])
+    assert args.reward_recipe == exp_r["path"]
+    assert args.state_recipe == exp_s["path"]
+
+    # Round-trip both wrapped exported JSON and raw recipe JSON
+    raw_r_path = tmp_path / "raw_reward.json"
+    raw_r_path.write_text(json.dumps(reward_preset), encoding="utf-8")
+    assert load_recipe_json(raw_r_path)["name"] == reward_preset["name"]
+
+    reward_recipe, starts = train_mod.load_studio_recipes(args.reward_recipe, args.state_recipe, None)
+    assert reward_recipe is not None
+    reward_fn = build_reward_from_recipe(reward_recipe)
+    assert isinstance(reward_fn, CombinedReward)
+    assert isinstance(starts, Starts)
+
+    # Also verify direct alias build_state_setter_from_recipe accepts wrapped export dict directly
+    wrapped_state_doc = json.loads(Path(exp_s["path"]).read_text(encoding="utf-8"))
+    starts_from_wrapped = build_state_setter_from_recipe(wrapped_state_doc, pool=16)
+    assert isinstance(starts_from_wrapped, Starts)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Env GPU recipe test")
+def test_train_studio_recipes_with_gpu_env(meshes, tmp_path: Path):
+    from eclipse_rl import Env
+    from eclipse_rl.ui.studio import build_state_setter_from_recipe, load_recipe_json
+
+    store = StudioStore(tmp_path / "runs")
+    exp_r = store.export_recipe("reward", "gpu_env_reward", BUILTIN_REWARD_PRESETS[0])
+    exp_s = store.export_recipe("state", "gpu_env_state", BUILTIN_STATE_PRESETS[1])
+
+    reward_fn = build_reward_from_recipe(load_recipe_json(exp_r["path"]))
+    starts = build_state_setter_from_recipe(load_recipe_json(exp_s["path"]), pool=32)
+
+    env = Env(meshes, n_sims=4, team_size=2, reward_fn=reward_fn, starts=starts)
+    obs = env.reset()
+    assert obs.shape[0] == 4 * 4
+    assert bool(torch.isfinite(obs).all())
+
+    for _ in range(4):
+        actions = torch.zeros(env.n_agents, dtype=torch.long, device=env.device)
+        obs, rew, term, trunc, goal = env.step(actions)
+        assert rew.shape == (env.n_agents,)
+        assert bool(torch.isfinite(rew).all())
+        assert len(env.term_names) >= 1
+

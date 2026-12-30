@@ -18,9 +18,14 @@ from eclipse_rl import (  # noqa: E402
     Env, ExtObs, OpponentPool, PPO, PPOConfig, Starts, TrainLog, find_sims, init_distributed, make_mode_preset,
 )
 from eclipse_rl.ui.live_bridge import LiveBridge, state_to_arena_frame  # noqa: E402
+from eclipse_rl.ui.studio import (  # noqa: E402
+    build_reward_from_recipe,
+    build_state_setter_from_recipe,
+    load_recipe_json,
+)
 
 
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--meshes", default="", help="folder with the dumped Soccar collision meshes (.cmf)")
     ap.add_argument("--sims", default="2048", help="matches per mode (and GPU), or 'auto' to measure the fastest number")
@@ -74,17 +79,43 @@ def main():
                     help="PFSP exponent for --old-opponents (e.g. 2.0 samples harder snapshots more often)")
     ap.add_argument("--starts", default=None,
                     help="start situations and their shares, e.g. air=0.2,wall=0.1,shot=0.1 (rest: kickoffs)")
+    ap.add_argument("--reward-recipe", default=None,
+                    help="path to a Reward Studio JSON recipe file")
+    ap.add_argument("--state-recipe", default=None,
+                    help="path to a State Setter Studio JSON recipe file")
     ap.add_argument("--tensorboard", action="store_true", help="also log for TensorBoard (pip install tensorboard)")
     ap.add_argument("--live-bridge", action="store_true",
                     help="emit live metrics/arena snapshots and poll live_tune.json for the EclipseRL Control Panel")
+    return ap
+
+
+def load_studio_recipes(
+    reward_recipe_path: str | None = None,
+    state_recipe_path: str | None = None,
+    starts_spec: str | None = None,
+):
+    """Load optional Studio JSON recipes into ``(reward_recipe_dict, starts_obj)``."""
+    reward_recipe = load_recipe_json(reward_recipe_path) if reward_recipe_path else None
+    if state_recipe_path:
+        state_recipe = load_recipe_json(state_recipe_path)
+        starts = build_state_setter_from_recipe(state_recipe)
+    else:
+        starts = Starts.parse(starts_spec) if starts_spec else None
+    return reward_recipe, starts
+
+
+def main():
+    ap = build_arg_parser()
     args = ap.parse_args()
     if not args.meshes and not args.arena and args.mode not in ("hoops", "dropshot"):
         ap.error("--meshes is required unless --arena is set or using procedural hoops/dropshot")
     if args.sims != "auto" and not args.sims.isdigit():
         ap.error("--sims must be a number or 'auto'")
     try:
-        starts = Starts.parse(args.starts) if args.starts else None
-    except ValueError as e:
+        reward_recipe, starts = load_studio_recipes(
+            args.reward_recipe, args.state_recipe, args.starts,
+        )
+    except (OSError, ValueError) as e:
         ap.error(str(e))
 
     dist = init_distributed()
@@ -117,6 +148,8 @@ def main():
                 obs_builder = preset.obs
                 action_parser = preset.action_parser
                 reward_fn = preset.reward
+            if reward_recipe is not None:
+                reward_fn = build_reward_from_recipe(reward_recipe)
             built.append(Env(
                 args.meshes, n_sims, team_size=m, tick_skip=args.tick_skip,
                 no_touch_seconds=args.no_touch,

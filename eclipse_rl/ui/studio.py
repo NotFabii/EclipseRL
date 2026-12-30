@@ -1030,6 +1030,7 @@ def _extract_recipe(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_reward_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
+    recipe = _extract_recipe(recipe)
     if not isinstance(recipe, dict):
         raise ValueError("Reward recipe must be an object")
     raw_comps = recipe.get("components")
@@ -1077,6 +1078,7 @@ def _normalize_reward_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_state_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
+    recipe = _extract_recipe(recipe)
     if not isinstance(recipe, dict):
         raise ValueError("State recipe must be an object")
     raw_comps = recipe.get("components")
@@ -1169,7 +1171,28 @@ class CombinedReward(RewardFn):
         if not out:
             out["zero"] = torch.zeros((N, C), dtype=torch.float32, device=dev)
 
-        self._prev_state = s
+        if prev is None:
+            # Clone step-delta tensors so in-place GPU Sim.final_state reuse never clobbers _prev_state.
+            self._prev_state = State(
+                ball_pos=s.ball_pos.clone(),
+                ball_vel=s.ball_vel.clone(),
+                ball_ang=s.ball_ang.clone(),
+                car_pos=s.car_pos.clone(),
+                car_vel=s.car_vel.clone(),
+                car_ang=s.car_ang.clone(),
+                car_forward=s.car_forward.clone(),
+                car_up=s.car_up.clone(),
+                boost=s.boost.clone(),
+                on_ground=s.on_ground.clone(),
+                has_flip=s.has_flip.clone(),
+                is_demoed=s.is_demoed.clone(),
+                team=s.team.clone(),
+                touched=s.touched.clone(),
+                supersonic=s.supersonic.clone(),
+                pads=s.pads.clone(),
+            )
+        else:
+            self._prev_state = s
         return out
 
 
@@ -2427,6 +2450,15 @@ def build_starts_from_recipe(recipe: dict[str, Any], pool: int = 4096) -> Starts
     return Starts(pool=pool, **shares)
 
 
+build_state_setter_from_recipe = build_starts_from_recipe
+
+
+def load_recipe_json(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Load a Studio reward or state recipe JSON file (handles both exported wrapper and raw recipe dicts)."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    return _extract_recipe(raw)
+
+
 def _check_sample_warnings(ball_pos: list[float], cars: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Run bounds, wall-clip, car-overlap, and ball-overlap sanity checks on a sampled state."""
     warnings: list[dict[str, str]] = []
@@ -2884,6 +2916,8 @@ __all__ = [
     "evaluate_reward_fn",
     "test_reward_recipe",
     "build_starts_from_recipe",
+    "build_state_setter_from_recipe",
+    "load_recipe_json",
     "sample_state_recipe",
     "generate_state_code",
 ]
