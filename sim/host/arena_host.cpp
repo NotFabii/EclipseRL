@@ -4,12 +4,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <sstream>
+#include <string>
 #include <tuple>
 
 namespace esim {
@@ -517,7 +520,8 @@ void computeSafeOctagonBounds(const GridHost& g, float initX, float initY, float
 bool buildArenaFromMeshes(ArenaHost& ah, std::vector<RawMesh>& rawMeshes,
                           float extX_UU, float extY_UU, float height_UU, int hasSidePlanes,
                           float cellUU, float ballRadiusUU,
-                          double gMinX, double gMaxX, double gMinY, double gMaxY, double gMinZ, double gMaxZ)
+                          double gMinX, double gMaxX, double gMinY, double gMaxY, double gMinZ, double gMaxZ,
+                          float wheelCellUU = 32.f)
 {
     ah.tris.clear(); ah.edgeInfo.clear(); ah.meshOf.clear(); ah.bvhOrderOf.clear();
     ah.extentX = extX_UU * UU_TO_BT;
@@ -623,7 +627,7 @@ bool buildArenaFromMeshes(ArenaHost& ah, std::vector<RawMesh>& rawMeshes,
     buildGridBounds(ah.ballGrid, ah.tris, cellUU, ballRadiusUU, gMinX, gMaxX, gMinY, gMaxY, gMinZ, gMaxZ);
     buildBroadphase(ah, meshBvh, meshLo, meshHi, nMeshes, extX_UU, height_UU, hasSidePlanes);
     ah.carGrid = ah.ballGrid;
-    buildGridBounds(ah.wheelGrid, ah.tris, 32.f, 56.f, gMinX, gMaxX, gMinY, gMaxY, gMinZ, gMaxZ);
+    buildGridBounds(ah.wheelGrid, ah.tris, wheelCellUU, 56.f, gMinX, gMaxX, gMinY, gMaxY, gMinZ, gMaxZ);
     computeSafeOctagonBounds(ah.ballGrid, extX_UU * 0.92f, extY_UU * 0.92f, (extX_UU + extY_UU) * 0.85f, height_UU * 0.88f,
                              ah.ballSafeX, ah.ballSafeY, ah.ballSafeDiag, ah.ballSafeZMax);
     computeSafeOctagonBounds(ah.wheelGrid, extX_UU * 0.92f, extY_UU * 0.92f, (extX_UU + extY_UU) * 0.85f, height_UU * 0.88f,
@@ -794,15 +798,538 @@ bool ArenaHost::load(const std::string& meshDir, float cellUU, float ballRadiusU
     extentY = ARENA_EXTENT_Y * UU_TO_BT;
     height = ARENA_HEIGHT * UU_TO_BT;
     hasSidePlanes = 1;
+    customCfg = customArenaCfgDefault();
+    return true;
+}
+
+namespace {
+
+// Minimal dependency-free JSON parser for optional arena.json custom map metadata.
+struct JsonVal {
+    enum Type { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } type = J_NULL;
+    bool b = false;
+    double num = 0.0;
+    std::string str;
+    std::vector<JsonVal> arr;
+    std::map<std::string, JsonVal> obj;
+
+    const JsonVal* get(const std::string& k) const {
+        if (type != J_OBJ) return nullptr;
+        auto it = obj.find(k);
+        return it == obj.end() ? nullptr : &it->second;
+    }
+    bool asFloat(float& out) const {
+        if (type == J_NUM) { out = (float)num; return true; }
+        return false;
+    }
+    bool asBool(bool& out) const {
+        if (type == J_BOOL) { out = b; return true; }
+        if (type == J_NUM) { out = (num != 0.0); return true; }
+        return false;
+    }
+};
+
+struct JsonParser {
+    const std::string& s;
+    size_t p = 0;
+
+    void skipWs() {
+        while (p < s.size()) {
+            char c = s[p];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { p++; continue; }
+            if (c == '/' && p + 1 < s.size() && s[p + 1] == '/') {
+                while (p < s.size() && s[p] != '\n') p++;
+                continue;
+            }
+            break;
+        }
+    }
+    bool parseStr(std::string& out) {
+        skipWs();
+        if (p >= s.size() || s[p] != '"') return false;
+        p++;
+        out.clear();
+        while (p < s.size() && s[p] != '"') {
+            if (s[p] == '\\' && p + 1 < s.size()) {
+                p++;
+                char esc = s[p++];
+                if (esc == 'n') out.push_back('\n');
+                else if (esc == 't') out.push_back('\t');
+                else if (esc == 'r') out.push_back('\r');
+                else out.push_back(esc);
+            } else {
+                out.push_back(s[p++]);
+            }
+        }
+        if (p >= s.size() || s[p] != '"') return false;
+        p++;
+        return true;
+    }
+    bool parseVal(JsonVal& v) {
+        skipWs();
+        if (p >= s.size()) return false;
+        char c = s[p];
+        if (c == '{') {
+            p++;
+            v.type = JsonVal::J_OBJ;
+            skipWs();
+            if (p < s.size() && s[p] == '}') { p++; return true; }
+            while (p < s.size()) {
+                std::string k;
+                if (!parseStr(k)) return false;
+                skipWs();
+                if (p >= s.size() || s[p] != ':') return false;
+                p++;
+                JsonVal child;
+                if (!parseVal(child)) return false;
+                v.obj[std::move(k)] = std::move(child);
+                skipWs();
+                if (p < s.size() && s[p] == ',') { p++; continue; }
+                if (p < s.size() && s[p] == '}') { p++; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            p++;
+            v.type = JsonVal::J_ARR;
+            skipWs();
+            if (p < s.size() && s[p] == ']') { p++; return true; }
+            while (p < s.size()) {
+                JsonVal child;
+                if (!parseVal(child)) return false;
+                v.arr.push_back(std::move(child));
+                skipWs();
+                if (p < s.size() && s[p] == ',') { p++; continue; }
+                if (p < s.size() && s[p] == ']') { p++; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == '"') {
+            v.type = JsonVal::J_STR;
+            return parseStr(v.str);
+        }
+        if (s.compare(p, 4, "true") == 0) { v.type = JsonVal::J_BOOL; v.b = true; p += 4; return true; }
+        if (s.compare(p, 5, "false") == 0) { v.type = JsonVal::J_BOOL; v.b = false; p += 5; return true; }
+        if (s.compare(p, 4, "null") == 0) { v.type = JsonVal::J_NULL; p += 4; return true; }
+        if (c == '-' || c == '+' || std::isdigit((unsigned char)c) || c == '.') {
+            char* endPtr = nullptr;
+            const char* start = s.c_str() + p;
+            double val = std::strtod(start, &endPtr);
+            if (endPtr == start) return false;
+            v.type = JsonVal::J_NUM;
+            v.num = val;
+            p = (size_t)(endPtr - s.c_str());
+            return true;
+        }
+        return false;
+    }
+};
+
+std::string toLowerCopy(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+bool parseVec3(const JsonVal& v, float out[3]) {
+    if (v.type == JsonVal::J_ARR && v.arr.size() >= 3) {
+        return v.arr[0].asFloat(out[0]) && v.arr[1].asFloat(out[1]) && v.arr[2].asFloat(out[2]);
+    }
+    if (v.type == JsonVal::J_OBJ) {
+        const JsonVal* x = v.get("x");
+        const JsonVal* y = v.get("y");
+        const JsonVal* z = v.get("z");
+        if (x && y && z) return x->asFloat(out[0]) && y->asFloat(out[1]) && z->asFloat(out[2]);
+    }
+    return false;
+}
+
+int parseGoalScoringTeam(const JsonVal& g, int defaultDefendingTeam) {
+    // defendingTeam 0 (blue) -> orange scores (2); defendingTeam 1 (orange) -> blue scores (1)
+    if (const JsonVal* st = g.get("scoring_team")) {
+        if (st->type == JsonVal::J_STR) {
+            std::string lo = toLowerCopy(st->str);
+            if (lo == "blue") return 1;
+            if (lo == "orange") return 2;
+        } else if (st->type == JsonVal::J_NUM) {
+            int iv = (int)st->num;
+            if (iv == 1 || iv == 2) return iv;
+        }
+    }
+    int defTeam = defaultDefendingTeam;
+    if (const JsonVal* tm = g.get("team")) {
+        if (tm->type == JsonVal::J_STR) {
+            std::string lo = toLowerCopy(tm->str);
+            if (lo == "blue") defTeam = 0;
+            else if (lo == "orange") defTeam = 1;
+        } else if (tm->type == JsonVal::J_NUM) {
+            defTeam = ((int)tm->num == 0) ? 0 : 1;
+        }
+    }
+    return (defTeam == 0) ? 2 : 1;
+}
+
+void parseGoalEntry(const JsonVal& g, int defaultDefendingTeam, CustomArenaCfg& cfg) {
+    if (cfg.nGoals >= MAX_CUSTOM_GOALS) return;
+    if (g.type == JsonVal::J_ARR) {
+        for (const auto& item : g.arr) parseGoalEntry(item, defaultDefendingTeam, cfg);
+        return;
+    }
+    if (g.type == JsonVal::J_NUM) {
+        // Shorthand: "blue": -5120 / "orange": 5120
+        CustomGoal cg{};
+        cg.scoringTeam = (defaultDefendingTeam == 0) ? 2 : 1;
+        cg.kind = 2;
+        cg.minY = (float)g.num;
+        cg.maxY = (cg.minY >= 0.f) ? 1.f : -1.f;
+        cfg.goals[cfg.nGoals++] = cg;
+        return;
+    }
+    if (g.type != JsonVal::J_OBJ) return;
+
+    CustomGoal cg{};
+    cg.scoringTeam = parseGoalScoringTeam(g, defaultDefendingTeam);
+
+    // Box forms: {"min":[...], "max":[...]}, {"box":[[...],[...]]}, {"x_min":..., ...}
+    const JsonVal* mn = g.get("min");
+    const JsonVal* mx = g.get("max");
+    if (mn && mx) {
+        float a[3], b[3];
+        if (parseVec3(*mn, a) && parseVec3(*mx, b)) {
+            cg.kind = 1;
+            cg.minX = std::min(a[0], b[0]); cg.maxX = std::max(a[0], b[0]);
+            cg.minY = std::min(a[1], b[1]); cg.maxY = std::max(a[1], b[1]);
+            cg.minZ = std::min(a[2], b[2]); cg.maxZ = std::max(a[2], b[2]);
+            cfg.goals[cfg.nGoals++] = cg;
+            return;
+        }
+    }
+    if (const JsonVal* bx = g.get("box")) {
+        if (bx->type == JsonVal::J_ARR && bx->arr.size() >= 2) {
+            float a[3], b[3];
+            if (parseVec3(bx->arr[0], a) && parseVec3(bx->arr[1], b)) {
+                cg.kind = 1;
+                cg.minX = std::min(a[0], b[0]); cg.maxX = std::max(a[0], b[0]);
+                cg.minY = std::min(a[1], b[1]); cg.maxY = std::max(a[1], b[1]);
+                cg.minZ = std::min(a[2], b[2]); cg.maxZ = std::max(a[2], b[2]);
+                cfg.goals[cfg.nGoals++] = cg;
+                return;
+            }
+        }
+    }
+    if (g.get("x_min") && g.get("x_max") && g.get("y_min") && g.get("y_max")) {
+        float x0 = 0, x1 = 0, y0 = 0, y1 = 0, z0 = -1000.f, z1 = 10000.f;
+        g.get("x_min")->asFloat(x0); g.get("x_max")->asFloat(x1);
+        g.get("y_min")->asFloat(y0); g.get("y_max")->asFloat(y1);
+        if (auto* v = g.get("z_min")) v->asFloat(z0);
+        if (auto* v = g.get("z_max")) v->asFloat(z1);
+        cg.kind = 1;
+        cg.minX = std::min(x0, x1); cg.maxX = std::max(x0, x1);
+        cg.minY = std::min(y0, y1); cg.maxY = std::max(y0, y1);
+        cg.minZ = std::min(z0, z1); cg.maxZ = std::max(z0, z1);
+        cfg.goals[cfg.nGoals++] = cg;
+        return;
+    }
+
+    // Plane forms: {"y": ...}, {"plane_y": ...}, {"value": ..., "dir": ...}
+    float planeY = 0.f;
+    bool hasPlane = false;
+    if (auto* v = g.get("y")) hasPlane = v->asFloat(planeY);
+    else if (auto* v = g.get("plane_y")) hasPlane = v->asFloat(planeY);
+    else if (auto* v = g.get("value")) hasPlane = v->asFloat(planeY);
+    if (hasPlane) {
+        float dir = (planeY != 0.f) ? (planeY > 0.f ? 1.f : -1.f) : (defaultDefendingTeam == 0 ? -1.f : 1.f);
+        if (auto* d = g.get("dir")) d->asFloat(dir);
+        cg.kind = 2;
+        cg.minY = planeY;
+        cg.maxY = (dir >= 0.f) ? 1.f : -1.f;
+        cfg.goals[cfg.nGoals++] = cg;
+    }
+}
+
+bool parseSpawnEntry(const JsonVal& s, float out[4]) {
+    out[0] = 0.f; out[1] = 0.f; out[2] = 17.f; out[3] = 0.f;
+    if (s.type == JsonVal::J_ARR) {
+        if (s.arr.size() >= 4) {
+            return s.arr[0].asFloat(out[0]) && s.arr[1].asFloat(out[1]) && s.arr[2].asFloat(out[2]) && s.arr[3].asFloat(out[3]);
+        }
+        if (s.arr.size() == 3) {
+            return s.arr[0].asFloat(out[0]) && s.arr[1].asFloat(out[1]) && s.arr[2].asFloat(out[3]);
+        }
+        return false;
+    }
+    if (s.type == JsonVal::J_OBJ) {
+        if (const JsonVal* p = s.get("pos")) {
+            float v[3];
+            if (!parseVec3(*p, v)) return false;
+            out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+        } else {
+            if (!s.get("x") || !s.get("y")) return false;
+            s.get("x")->asFloat(out[0]);
+            s.get("y")->asFloat(out[1]);
+            if (auto* z = s.get("z")) z->asFloat(out[2]);
+        }
+        if (auto* y = s.get("yaw")) y->asFloat(out[3]);
+        return true;
+    }
+    return false;
+}
+
+bool parseArenaJson(const std::filesystem::path& jsonPath, CustomArenaCfg& cfg,
+                    bool& hasBoundsX, bool& hasBoundsY, bool& hasBoundsZ, bool& hasSidePlanesFlag)
+{
+    std::ifstream f(jsonPath);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    std::string text = ss.str();
+    JsonParser parser{text, 0};
+    JsonVal root;
+    if (!parser.parseVal(root) || root.type != JsonVal::J_OBJ) {
+        std::fprintf(stderr, "[arena] failed to parse JSON %s\n", jsonPath.string().c_str());
+        return false;
+    }
+
+    if (const JsonVal* b = root.get("bounds")) {
+        if (b->type == JsonVal::J_OBJ) {
+            if (auto* v = b->get("extent_x")) { if (v->asFloat(cfg.extentX)) hasBoundsX = true; }
+            if (auto* v = b->get("extent_y")) { if (v->asFloat(cfg.extentY)) hasBoundsY = true; }
+            if (auto* v = b->get("ceiling_z")) { if (v->asFloat(cfg.ceilingZ)) hasBoundsZ = true; }
+            else if (auto* v = b->get("height")) { if (v->asFloat(cfg.ceilingZ)) hasBoundsZ = true; }
+            if (auto* v = b->get("has_side_planes")) {
+                bool sp = true;
+                if (v->asBool(sp)) { cfg.hasSidePlanes = sp ? 1 : 0; hasSidePlanesFlag = true; }
+            }
+        }
+    }
+
+    if (const JsonVal* gv = root.get("gravity_z")) {
+        if (gv->asFloat(cfg.gravityZ)) cfg.hasGravity = 1;
+    } else if (const JsonVal* gv2 = root.get("gravity")) {
+        if (gv2->asFloat(cfg.gravityZ)) cfg.hasGravity = 1;
+    }
+
+    if (const JsonVal* bs = root.get("ball_spawn")) {
+        if (parseVec3(*bs, cfg.ballSpawn)) cfg.hasBallSpawn = 1;
+    }
+
+    if (const JsonVal* goals = root.get("goals")) {
+        if (goals->type == JsonVal::J_OBJ) {
+            if (auto* bg = goals->get("blue")) parseGoalEntry(*bg, 0, cfg);
+            if (auto* og = goals->get("orange")) parseGoalEntry(*og, 1, cfg);
+        } else if (goals->type == JsonVal::J_ARR) {
+            for (const auto& item : goals->arr) parseGoalEntry(item, 1, cfg);
+        }
+    }
+
+    if (const JsonVal* spawns = root.get("spawns")) {
+        if (spawns->type == JsonVal::J_OBJ) {
+            if (const JsonVal* bs = spawns->get("blue")) {
+                if (bs->type == JsonVal::J_ARR) {
+                    for (const auto& sp : bs->arr) {
+                        if (cfg.nBlueSpawns >= MAX_CUSTOM_SPAWNS) break;
+                        if (parseSpawnEntry(sp, cfg.blueSpawns[cfg.nBlueSpawns])) cfg.nBlueSpawns++;
+                    }
+                }
+            }
+            if (const JsonVal* os = spawns->get("orange")) {
+                if (os->type == JsonVal::J_ARR) {
+                    for (const auto& sp : os->arr) {
+                        if (cfg.nOrangeSpawns >= MAX_CUSTOM_SPAWNS) break;
+                        if (parseSpawnEntry(sp, cfg.orangeSpawns[cfg.nOrangeSpawns])) cfg.nOrangeSpawns++;
+                    }
+                }
+            }
+        } else if (spawns->type == JsonVal::J_ARR) {
+            for (const auto& sp : spawns->arr) {
+                int tm = 0;
+                if (sp.type == JsonVal::J_OBJ) {
+                    if (const JsonVal* t = sp.get("team")) {
+                        if (t->type == JsonVal::J_STR && toLowerCopy(t->str) == "orange") tm = 1;
+                        else if (t->type == JsonVal::J_NUM && (int)t->num != 0) tm = 1;
+                    }
+                }
+                float vals[4];
+                if (!parseSpawnEntry(sp, vals)) continue;
+                if (tm == 0 && cfg.nBlueSpawns < MAX_CUSTOM_SPAWNS) {
+                    std::copy(vals, vals + 4, cfg.blueSpawns[cfg.nBlueSpawns++]);
+                } else if (tm == 1 && cfg.nOrangeSpawns < MAX_CUSTOM_SPAWNS) {
+                    std::copy(vals, vals + 4, cfg.orangeSpawns[cfg.nOrangeSpawns++]);
+                }
+            }
+        }
+        // Auto-mirror blue spawns to orange if orange omitted
+        if (cfg.nBlueSpawns > 0 && cfg.nOrangeSpawns == 0) {
+            constexpr float PI = 3.14159265358979323846f;
+            for (int k = 0; k < cfg.nBlueSpawns; k++) {
+                cfg.orangeSpawns[k][0] = -cfg.blueSpawns[k][0];
+                cfg.orangeSpawns[k][1] = -cfg.blueSpawns[k][1];
+                cfg.orangeSpawns[k][2] =  cfg.blueSpawns[k][2];
+                cfg.orangeSpawns[k][3] =  cfg.blueSpawns[k][3] + PI;
+            }
+            cfg.nOrangeSpawns = cfg.nBlueSpawns;
+        }
+    }
+
+    if (const JsonVal* pads = root.get("boost_pads")) {
+        if (pads->type == JsonVal::J_ARR) {
+            for (const auto& p : pads->arr) {
+                if (cfg.nPads >= MAX_CUSTOM_PADS) break;
+                float pos[3] = {0.f, 0.f, 70.f};
+                bool isBig = false;
+                bool ok = false;
+                if (p.type == JsonVal::J_ARR && p.arr.size() >= 3) {
+                    ok = p.arr[0].asFloat(pos[0]) && p.arr[1].asFloat(pos[1]) && p.arr[2].asFloat(pos[2]);
+                    if (p.arr.size() >= 4) p.arr[3].asBool(isBig);
+                    else isBig = (pos[2] >= 72.f);
+                } else if (p.type == JsonVal::J_OBJ) {
+                    if (const JsonVal* pv = p.get("pos")) ok = parseVec3(*pv, pos);
+                    else if (p.get("x") && p.get("y")) {
+                        ok = p.get("x")->asFloat(pos[0]) && p.get("y")->asFloat(pos[1]);
+                        if (auto* zv = p.get("z")) zv->asFloat(pos[2]);
+                    }
+                    if (auto* bv = p.get("big")) bv->asBool(isBig);
+                    else if (auto* bv2 = p.get("is_big")) bv2->asBool(isBig);
+                    else if (auto* sv = p.get("size")) {
+                        if (sv->type == JsonVal::J_STR) isBig = (toLowerCopy(sv->str) == "big");
+                    } else {
+                        isBig = (pos[2] >= 72.f);
+                    }
+                }
+                if (ok) {
+                    const int idx = cfg.nPads++;
+                    cfg.padPos[idx][0] = pos[0]; cfg.padPos[idx][1] = pos[1]; cfg.padPos[idx][2] = pos[2];
+                    cfg.padBig[idx] = isBig ? 1 : 0;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool ArenaHost::loadCustom(const std::string& arenaDir, float cellUU, float ballRadiusUU, float carRadiusUU)
+{
+    (void)carRadiusUU;
+    namespace fs = std::filesystem;
+    fs::path dir(arenaDir);
+    if (!fs::exists(dir) || !fs::is_directory(dir)) {
+        std::fprintf(stderr, "[arena] custom arena dir not found: %s\n", arenaDir.c_str());
+        return false;
+    }
+    fs::path meshFolder = dir;
+    std::vector<fs::path> files;
+    for (auto& e : fs::directory_iterator(meshFolder))
+        if (e.path().extension() == ".cmf") files.push_back(e.path());
+    if (files.empty() && fs::exists(dir / "soccar") && fs::is_directory(dir / "soccar")) {
+        meshFolder = dir / "soccar";
+        for (auto& e : fs::directory_iterator(meshFolder))
+            if (e.path().extension() == ".cmf") files.push_back(e.path());
+    }
+    std::sort(files.begin(), files.end());
+    if (files.empty()) {
+        std::fprintf(stderr, "[arena] no .cmf files found in custom arena dir: %s\n", arenaDir.c_str());
+        return false;
+    }
+
+    std::vector<RawMesh> rawMeshes;
+    for (auto& f : files) {
+        RawMesh m;
+        if (!readCmf(f, m)) {
+            std::fprintf(stderr, "[arena] read error %s\n", f.string().c_str());
+            return false;
+        }
+        rawMeshes.push_back(std::move(m));
+    }
+    // Bullet static mesh IDs are 0..15 (planes are 16..19): merge extra meshes into slot 15 if > 16 files.
+    if (rawMeshes.size() > 16) {
+        RawMesh& dst = rawMeshes[15];
+        for (size_t mi = 16; mi < rawMeshes.size(); mi++) {
+            const int vOfs = (int)dst.v.size();
+            dst.v.insert(dst.v.end(), rawMeshes[mi].v.begin(), rawMeshes[mi].v.end());
+            for (auto t : rawMeshes[mi].t) {
+                dst.t.push_back({t[0] + vOfs, t[1] + vOfs, t[2] + vOfs});
+            }
+        }
+        rawMeshes.resize(16);
+    }
+
+    // Compute exact mesh AABB across all triangles (stored in BT, convert to UU)
+    float minX = 3.4e38f, maxX = -3.4e38f;
+    float minY = 3.4e38f, maxY = -3.4e38f;
+    float minZ = 3.4e38f, maxZ = -3.4e38f;
+    for (const auto& m : rawMeshes) {
+        for (const auto& t : m.t) {
+            for (int j = 0; j < 3; j++) {
+                const auto& v = m.v[t[j]];
+                minX = std::min(minX, v[0] * BT_TO_UU); maxX = std::max(maxX, v[0] * BT_TO_UU);
+                minY = std::min(minY, v[1] * BT_TO_UU); maxY = std::max(maxY, v[1] * BT_TO_UU);
+                minZ = std::min(minZ, v[2] * BT_TO_UU); maxZ = std::max(maxZ, v[2] * BT_TO_UU);
+            }
+        }
+    }
+    if (minX > maxX) {
+        minX = -ARENA_EXTENT_X; maxX = ARENA_EXTENT_X;
+        minY = -ARENA_EXTENT_Y; maxY = ARENA_EXTENT_Y;
+        minZ = 0.f; maxZ = ARENA_HEIGHT;
+    }
+
+    customCfg = customArenaCfgDefault();
+    customCfg.enabled = 1;
+    bool hasBoundsX = false, hasBoundsY = false, hasBoundsZ = false, hasSidePlanesFlag = false;
+    const fs::path jsonPath = dir / "arena.json";
+    if (fs::exists(jsonPath)) {
+        if (!parseArenaJson(jsonPath, customCfg, hasBoundsX, hasBoundsY, hasBoundsZ, hasSidePlanesFlag)) {
+            return false;
+        }
+    }
+
+    const float extX = hasBoundsX ? customCfg.extentX : std::max(512.f, std::max(std::fabs(minX), std::fabs(maxX)));
+    const float extY = hasBoundsY ? customCfg.extentY : std::max(512.f, std::max(std::fabs(minY), std::fabs(maxY)));
+    const float ceilZ = hasBoundsZ ? customCfg.ceilingZ : (maxZ > 100.f ? maxZ : ARENA_HEIGHT);
+    const int sidePlanes = hasSidePlanesFlag ? customCfg.hasSidePlanes : 1;
+    customCfg.extentX = extX;
+    customCfg.extentY = extY;
+    customCfg.ceilingZ = ceilZ;
+    customCfg.hasSidePlanes = sidePlanes;
+
+    const double gMinX = std::min((double)minX, -(double)extX) - 256.0;
+    const double gMaxX = std::max((double)maxX,  (double)extX) + 256.0;
+    const double gMinY = std::min((double)minY, -(double)extY) - 256.0;
+    const double gMaxY = std::max((double)maxY,  (double)extY) + 256.0;
+    const double gMinZ = std::min((double)minZ, 0.0) - 64.0;
+    const double gMaxZ = std::max((double)maxZ, (double)ceilZ) + 256.0;
+
+    // Auto-scale grid cell size for very large workshop maps so cell count stays bounded (< 3M cells).
+    float useCell = cellUU;
+    const double vol = (gMaxX - gMinX) * (gMaxY - gMinY) * (gMaxZ - gMinZ);
+    while (vol / ((double)useCell * useCell * useCell) > 3000000.0 && useCell < 512.f) {
+        useCell *= 1.5f;
+    }
+
+    const float wheelCell = std::max(32.f, useCell * 0.75f);
+    if (!buildArenaFromMeshes(*this, rawMeshes, extX, extY, ceilZ, sidePlanes,
+                              useCell, ballRadiusUU, gMinX, gMaxX, gMinY, gMaxY, gMinZ, gMaxZ, wheelCell)) {
+        return false;
+    }
+    // Disable open-field safe octagon shortcut on custom maps so interior pillars/ramps/rings are always tested!
+    ballSafeX = ballSafeY = ballSafeDiag = ballSafeZMax = 0.f;
+    wheelSafeX = wheelSafeY = wheelSafeDiag = wheelSafeZMax = 0.f;
     return true;
 }
 
 bool ArenaHost::loadMode(const std::string& meshDir, int mode, float cellUU, float ballRadiusUU, float carRadiusUU)
 {
     namespace fs = std::filesystem;
+    if (mode == MODE_CUSTOM) {
+        return loadCustom(meshDir, 48.f, 115.f, carRadiusUU);
+    }
     if (mode != MODE_HOOPS && mode != MODE_DROPSHOT) {
         return load(meshDir, cellUU, ballRadiusUU, carRadiusUU);
     }
+    customCfg = customArenaCfgDefault();
     const char* sub = (mode == MODE_HOOPS) ? "hoops" : "dropshot";
     fs::path dir = fs::path(meshDir) / sub;
     std::vector<fs::path> files;

@@ -16,8 +16,76 @@ enum GameMode : int {
     MODE_SNOWDAY    = 3,
     MODE_DROPSHOT   = 4,
     MODE_RUMBLE     = 5,
-    N_MODES         = 6
+    MODE_CUSTOM     = 6,
+    N_MODES         = 7
 };
+
+// ---------------------------------------------------------------- Custom & Non-Standard Arena Config (v3.1)
+constexpr int MAX_CUSTOM_GOALS  = 8;
+constexpr int MAX_CUSTOM_SPAWNS = 8;
+constexpr int MAX_CUSTOM_PADS   = 34;
+
+struct CustomGoal {
+    int32_t scoringTeam;   // 1 = blue scores when ball enters, 2 = orange scores
+    int32_t kind;          // 0 = unused, 1 = AABB box [min, max] (UU), 2 = Y-plane (maxY > 0: y > minY + ballR; else y < minY - ballR)
+    float minX, minY, minZ;
+    float maxX, maxY, maxZ;
+};
+
+struct CustomArenaCfg {
+    int32_t enabled;       // 1 if loaded as custom arena
+    int32_t hasGravity;    // 1 if arena.json specified gravity_z
+    float   gravityZ;      // uu/s^2 (default GRAVITY_Z)
+    float   extentX;       // uu
+    float   extentY;       // uu
+    float   ceilingZ;      // uu
+    int32_t hasSidePlanes; // 0/1
+    int32_t nGoals;        // 0 = fallback to standard Soccar goals
+    CustomGoal goals[MAX_CUSTOM_GOALS];
+    int32_t nBlueSpawns;   // 0 = fallback to standard spawns
+    float   blueSpawns[MAX_CUSTOM_SPAWNS][4];   // x, y, z, yaw (UU, rad)
+    int32_t nOrangeSpawns;
+    float   orangeSpawns[MAX_CUSTOM_SPAWNS][4]; // x, y, z, yaw (UU, rad)
+    int32_t hasBallSpawn;
+    float   ballSpawn[3];  // x, y, z (UU)
+    int32_t nPads;         // 0 = fallback to standard 34 Soccar pads
+    float   padPos[MAX_CUSTOM_PADS][3]; // x, y, z (UU)
+    uint8_t padBig[MAX_CUSTOM_PADS];    // 1 = big pad (100 boost, 10s), 0 = small pad (12 boost, 4s)
+};
+
+ESIM_HD CustomArenaCfg customArenaCfgDefault()
+{
+    CustomArenaCfg c{};
+    c.enabled = 0;
+    c.hasGravity = 0;
+    c.gravityZ = GRAVITY_Z;
+    c.extentX = ARENA_EXTENT_X;
+    c.extentY = ARENA_EXTENT_Y;
+    c.ceilingZ = ARENA_HEIGHT;
+    c.hasSidePlanes = 1;
+    return c;
+}
+
+ESIM_HD int customCheckGoal(V3 posBT, float ballRadiusUU, const CustomArenaCfg& cm)
+{
+    const float x = posBT.x * BT_TO_UU;
+    const float y = posBT.y * BT_TO_UU;
+    const float z = posBT.z * BT_TO_UU;
+    for (int g = 0; g < cm.nGoals; g++) {
+        const CustomGoal& cg = cm.goals[g];
+        if (cg.kind == 1) {
+            if (x >= cg.minX && x <= cg.maxX && y >= cg.minY && y <= cg.maxY && z >= cg.minZ && z <= cg.maxZ)
+                return cg.scoringTeam;
+        } else if (cg.kind == 2) {
+            if (cg.maxY > 0.f) {
+                if (y > cg.minY + ballRadiusUU) return cg.scoringTeam;
+            } else {
+                if (y < cg.minY - ballRadiusUU) return cg.scoringTeam;
+            }
+        }
+    }
+    return 0;
+}
 
 enum DemoMode : int {
     DEMO_NORMAL     = 0,

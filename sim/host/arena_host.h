@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include "../core/arena.cuh"
+#include "../core/modes.cuh"
 
 namespace esim {
 
@@ -41,11 +42,14 @@ struct ArenaHost {
     float extentY = ARENA_EXTENT_Y * UU_TO_BT;
     float height = ARENA_HEIGHT * UU_TO_BT;
     int hasSidePlanes = 1;
+    CustomArenaCfg customCfg = customArenaCfgDefault();
 
     // meshDir: folder containing soccar/mesh_*.cmf, or the .cmf files directly
     bool load(const std::string& meshDir, float cellUU = 32.f, float ballRadiusUU = 100.f, float carRadiusUU = 100.f);
     // Mode-aware arena loader: uses .cmf for soccar/hoops/dropshot if present, else generates exact procedural geometry.
     bool loadMode(const std::string& meshDir, int mode, float cellUU = 32.f, float ballRadiusUU = 100.f, float carRadiusUU = 100.f);
+    // Custom arena loader: loads any folder of .cmf meshes + optional arena.json metadata.
+    bool loadCustom(const std::string& arenaDir, float cellUU = 48.f, float ballRadiusUU = 115.f, float carRadiusUU = 100.f);
     ArenaView view() const
     {
         ArenaView v;

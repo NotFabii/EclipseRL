@@ -131,6 +131,7 @@ ESIM_API int esim_rmsnorm_bwd(const void* x, const void* dy, int is_bf16, const 
 #define ESIM_MODE_SNOWDAY    3
 #define ESIM_MODE_DROPSHOT   4
 #define ESIM_MODE_RUMBLE     5
+#define ESIM_MODE_CUSTOM     6
 
 #define ESIM_DEMO_NORMAL     0
 #define ESIM_DEMO_ON_CONTACT 1
@@ -189,3 +190,25 @@ ESIM_API int esim_set_dropshot_state(void* env, const uint8_t* tiles_in, const i
 // Directly sets Rumble powerup [n_sims][n_cars] int32, timer [n_sims][n_cars] float32, active [n_sims][n_cars] uint8.
 ESIM_API int esim_set_rumble_state(void* env, const int32_t* powerup_in, const float* timer_in,
                                    const uint8_t* active_in, const uint8_t* mask, void* stream);
+
+// ---------------------------------------------------------------- EclipseRL v3.1 Custom Maps & Match Clock
+// Loads any folder of .cmf collision meshes + optional arena.json (goals, spawns, boost_pads, bounds, gravity_z).
+ESIM_API void* esim_arena_load_custom(const char* arena_dir);
+
+// Reads back custom arena metadata (bounds[3] = extent_x, extent_y, ceiling_z in UU; gravity_z; custom boost pads).
+// Any output pointer may be NULL.
+ESIM_API int esim_arena_get_custom_info(void* arena, float* bounds_out, float* gravity_out, int32_t* has_gravity_out,
+                                        int32_t* n_pads_out, float* pad_pos_out, uint8_t* pad_big_out);
+
+// Enables (match_length_s > 0) or disables (<= 0) per-arena regulation clock, 0-second keep-up rule, and sudden-death OT.
+ESIM_API int esim_set_match_length(void* env, float match_length_s);
+
+// Exports match clock & score tensors on GPU (any NULL output pointer is skipped).
+ESIM_API int esim_export_match_state(void* env, float* time_remaining_out, int32_t* blue_score_out,
+                                     int32_t* orange_score_out, uint8_t* is_overtime_out,
+                                     uint8_t* match_ended_out, void* stream);
+
+// Directly sets match clock & score tensors on GPU for masked arenas (mask == NULL: all sims).
+ESIM_API int esim_set_match_state(void* env, const float* time_remaining_in, const int32_t* blue_score_in,
+                                  const int32_t* orange_score_in, const uint8_t* is_overtime_in,
+                                  const uint8_t* match_ended_in, const uint8_t* mask, void* stream);
