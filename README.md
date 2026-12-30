@@ -290,7 +290,7 @@ With `--shared-layers 2 --play-ahead` (overlapping rollout and update on two CUD
 | `FP8Linear` (`16384 x 512 -> 512` .. `2048`, fwd) | 0.45 – 5.02 ms | 0.34 – 2.98 ms | **1.35x – 1.68x** |
 | `BatchedLookaheadSearch` (`K=16, depth=4`, idle GPU) | — | **8.6 – 11.1 ms** | real-time lookahead |
 
-**Compared with [GoofPPO](https://github.com/Animentors/GoofPPO) 1.2** (`--features cuda`, cuBLASLt + CUDA graphs + auto-tuned `play_ahead`).
+**Compared with GoofPPO 1.2** (`--features cuda`, cuBLASLt + CUDA graphs + auto-tuned `play_ahead`).
 Both measured on the exact same PC (RTX 4060, AMD Ryzen 5 5500, Windows 11), 1v1 training in agent steps per second:
 
 | Cars | EclipseRL 2.2 | GoofPPO 1.2 (CPU physics) | GoofPPO 1.2 (EclipseRL physics*) | Speedup vs CPU / EclipseRL |
@@ -443,6 +443,4 @@ remain under their original Apache-2.0 license.
 Parts of `sim/core` reproduce [RocketSim](https://github.com/ZealanL/RocketSim) and
 [RocketGPU](https://github.com/thecosmicskye/RocketGPU) behaviour (MIT) and contain altered ports of
 [Bullet](https://github.com/bulletphysics/bullet3) routines (zlib); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-Thanks also to [RLGym](https://github.com/lucas-emery/rocket-league-gym) and
-[GoofPPO](https://github.com/Animentors/GoofPPO) (which inspired several v2.2 learner options such as `play_ahead`).
-Not affiliated with Psyonix or Epic Games.
+Thanks also to [RLGym](https://github.com/lucas-emery/rocket-league-gym). Not affiliated with Psyonix or Epic Games.
