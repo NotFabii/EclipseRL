@@ -343,14 +343,15 @@ in Unreal units (a car is ~118 uu long):
 [Accuracy](docs/accuracy.md) details the spread, what was measured in the game, and known differences. Run
 `pytest tests/test_accuracy.py` to replay all 306 recordings on your own GPU.
 
-**Extra modes (calibrated against real 120 Hz Rocket League & live 2v2 SSL matches):**
+**Extra modes (all 5 calibrated against real 120 Hz Rocket League & live 2v2 SSL matches):**
 
-| Mode | Real-game 120 Hz validation | Median ball error @ 1s |
+| Mode | Real-game 120 Hz validation | Median error @ 1s |
 |---|---|---:|
 | **Hoops** | 68 clean 1s clips from real 2v2 SSL matches (`Swishy`) | **0.67 uu** (`0.73 uu` on arena/rim bounces) |
 | **Dropshot** | 64 clean 1s clips from real 2v2 SSL matches (`Droppy`) | **0.49 uu** (`0.34 uu` on arena/floor bounces) |
 | **Snow Day** | Controlled 120 Hz puck slide & wall bounce | **2.88 uu** |
 | **Heatseeker** | Controlled 120 Hz car-touch homing curve | **4.20 uu** (`6.90 uu` @ 2s) |
+| **Rumble** | 149 clean 120 Hz clips across all 11 powerups (from 262 trials) | **29.81 uu** overall (Freezer `1.08 uu`, Swapper `3.19 uu`, Disruptor `13.53 uu`, Grapple `26.76 uu`, Haymaker `28.44 uu`, Power Hitter `29.40 uu`) |
 
 EclipseRL began as a CUDA port of [RocketSim](https://github.com/ZealanL/RocketSim) and incorporates mechanics and
 constants documented in RocketGPU (such as wheel-ball contacts for flip resets). All six hitboxes have their own
@@ -405,6 +406,7 @@ tests/         325+ pytest tests (set ECLIPSE_MESHES to run GPU simulator & accu
 
 ### Version 3.0
 
+- **v3.0.1 — Real 120 Hz Rumble Powerup Calibration:** calibrated all 11 Rumble powerups against 262 real 120 Hz Rocket League recordings (overall median error @ 1 s cut **9.1x** from `272.6 uu` to **`29.81 uu`** across 149 clean clips): exact `8500–8600 uu/s` spring/rope travel delays (`Haymaker`, `Boot`, `Plunger`, `Grapple`), exact `0.75 s` `Swapper` wind-up (`3.19 uu`), `0.50 s` zero-gravity `Freezer` deceleration ramp + `3.50 s` hold (`1.08 uu`), `Plunger` away-speed cancellation + `2400 uu/s²` pull for `1.30 s`, `1.65x` `Power Hitter` total hit impulse, `R=400 / H=650 uu` `Tornado` vortex cylinder, `1850 uu/s²` `Magnetizer` ramp, and exact contact-attach `Spikes` (`4.5 s` carry after attach).
 - **All 5 Extra Modes + Mutators on GPU (calibrated against real 120 Hz Rocket League):** `heatseeker` (`4.20 uu` homing @ 1s), `hoops` (`0.67 uu` median on SSL 2v2 matches), `snowday` (`2.88 uu` puck slide @ 1s), `dropshot` (`0.49 uu` median on SSL 2v2 matches, 140 GPU hex floor tiles + ball charge), and `rumble` (all 11 powerups + 9th `use_item` control channel), plus `Mutators`, automatic real `.cmf` loading for `soccar`/`hoops`/`dropshot` with procedural fallback, and a global contact-solver workspace (**-42% 3v3 VRAM**, **+48%** heavy-contact 3v3 speed, zero Soccar accuracy regression).
 - **Pre-tuned Starter Bot (`examples/starter_bot.py`):** drop-in multi-mode PPO recipe (`fast`, `balanced`, `long` presets) with CUDA-graph-compatible anti-plateau PBRS `StarterReward`, `Starts`, PFSP `OpponentPool`, cosine LR, and 1-command RLBot v5 export — see [Starter bot](docs/starter-bot.md).
 - **Fused v3 CUDA kernels:** deterministic zero-atomic `FusedExtObs` (**~9x** faster than PyTorch) and 14-term `ConfigurableReward` + `RewardWeights` (**>100x** faster than PyTorch, FP32 & BF16, CPU fallback).

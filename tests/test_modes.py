@@ -621,18 +621,22 @@ def test_rumble_charge_timer_and_all_11_powerups(meshes):
             sim.step(zero8)
         assert sim.export().ball_vel[0, 1].item() < -300.0, "Plunger should pull ball strongly toward car (-Y)"
 
-        # 3. HAYMAKER: punches ball away from car 0 (+Y) and resets to charging
+        # 3. HAYMAKER: punches ball away from car 0 (+Y) after spring travel delay and resets to charging
         setup(ball_pos=(0, 0, 200), c0_pos=(0, -600, 17.01), c1_pos=(2500, 2500, 17.01), pwr0=PWR_HAYMAKER)
         sim.step(zero8, use_item=trigger0)
+        for _ in range(4):  # ~0.13s covers 600 uu spring travel
+            sim.step(zero8)
         st = sim.export()
-        assert st.ball_vel[0, 1].item() > 1500.0, f"Haymaker should punch ball +Y, got vy={st.ball_vel[0, 1].item()}"
+        assert st.ball_vel[0, 1].item() > 2000.0, f"Haymaker should punch ball +Y, got vy={st.ball_vel[0, 1].item()}"
         assert (st.powerup[:, 0] == PWR_NONE).all() and (st.powerup_timer[:, 0] > 9.0).all()
 
-        # 4. BOOT: kicks opponent car 1 away (+Y) and upward (+Z)
+        # 4. BOOT: kicks opponent car 1 away (+Y) and upward (+Z) after travel delay
         setup(ball_pos=(2500, 0, 93.15), c0_pos=(0, -400, 17.01), c1_pos=(0, 400, 17.01), pwr0=PWR_BOOT)
         sim.step(zero8, use_item=trigger0)
+        for _ in range(4):  # ~0.13s covers 800 uu boot travel
+            sim.step(zero8)
         st = sim.export()
-        assert st.car_vel[0, 1, 1].item() > 1000.0 and st.car_vel[0, 1, 2].item() > 400.0, f"Boot failed: v={st.car_vel[0, 1]}"
+        assert st.car_vel[0, 1, 1].item() > 1400.0 and st.car_vel[0, 1, 2].item() > 500.0, f"Boot failed: v={st.car_vel[0, 1]}"
 
         # 5. MAGNET: attracts nearby ball toward car 0 (-Y)
         setup(ball_pos=(0, 200, 250), c0_pos=(0, -500, 17.01), c1_pos=(2500, 2500, 17.01), pwr0=PWR_MAGNET)
@@ -641,15 +645,15 @@ def test_rumble_charge_timer_and_all_11_powerups(meshes):
             sim.step(zero8)
         assert sim.export().ball_vel[0, 1].item() < -250.0, "Magnet should attract ball toward car"
 
-        # 6. GRAPPLE: reels car 0 rapidly toward ball (+Y, +Z)
+        # 6. GRAPPLE: reels car 0 rapidly toward ball (+Y, +Z) after rope travel delay
         setup(ball_pos=(0, 1500, 700), c0_pos=(0, -500, 17.01), c1_pos=(2500, 2500, 17.01), pwr0=PWR_GRAPPLE)
         sim.step(zero8, use_item=trigger0)
-        for _ in range(10):
+        for _ in range(14):
             sim.step(zero8)
         st = sim.export()
-        assert st.car_vel[0, 0, 1].item() > 1200.0 and st.car_pos[0, 0, 1].item() > -200.0, f"Grapple failed: v={st.car_vel[0, 0]}"
+        assert st.car_vel[0, 0, 1].item() > 1400.0 and st.car_pos[0, 0, 1].item() > -100.0, f"Grapple failed: v={st.car_vel[0, 0]}"
 
-        # 7. DISRUPTOR: forces opponent car 1 to boost forward (-Y) even with zero controls
+        # 7. DISRUPTOR: forces opponent car 1 to boost forward (-Y) with 100 boost even with zero controls
         setup(ball_pos=(2500, 0, 93.15), c0_pos=(0, -1000, 17.01), c1_pos=(0, 1000, 17.01), pwr0=PWR_DISRUPTOR)
         sim.step(zero8, use_item=trigger0)
         for _ in range(15):
@@ -657,14 +661,16 @@ def test_rumble_charge_timer_and_all_11_powerups(meshes):
         st = sim.export()
         assert st.car_vel[0, 1, 1].item() < -800.0, f"Disruptor should force opponent to boost forward (-Y), got v={st.car_vel[0, 1]}"
 
-        # 8. FREEZER: freezes moving mid-air ball completely stationary
-        setup(ball_pos=(0, 0, 800), ball_vel=(1200, 1200, 500), c0_pos=(-1500, -1500, 17.01), c1_pos=(1500, 1500, 17.01), pwr0=PWR_FREEZER)
+        # 8. FREEZER: linearly decelerates mid-air ball over 0.50s zero-g ramp, then holds completely stationary
+        setup(ball_pos=(0, 0, 800), ball_vel=(1200, 1200, 500), c0_pos=(-1000, -1000, 17.01), c1_pos=(1500, 1500, 17.01), pwr0=PWR_FREEZER)
         sim.step(zero8, use_item=trigger0)
+        for _ in range(17):  # >0.50s ramp completes
+            sim.step(zero8)
         z_frozen = sim.export().ball_pos[0, 2].item()
         for _ in range(10):
             sim.step(zero8)
         st = sim.export()
-        assert st.ball_vel[0].norm().item() < 1e-3, f"Freezer should hold ball stationary, got vel={st.ball_vel[0]}"
+        assert st.ball_vel[0].norm().item() < 1e-3, f"Freezer should hold ball stationary after 0.5s ramp, got vel={st.ball_vel[0]}"
         assert abs(st.ball_pos[0, 2].item() - z_frozen) < 1e-2
 
         # 9. POWER_HITTER: demolishes opponent on slow contact (700 uu/s)
@@ -680,20 +686,22 @@ def test_rumble_charge_timer_and_all_11_powerups(meshes):
                 break
         assert demoed, "Power Hitter must demolish opponent on slow contact"
 
-        # 10. SWAPPER: swaps car 0 and car 1 positions
+        # 10. SWAPPER: swaps car 0 and car 1 positions after 0.75s wind-up
         setup(ball_pos=(2500, 0, 93.15), c0_pos=(-1200, -1500, 17.01), c1_pos=(1400, 1600, 17.01), pwr0=PWR_SWAPPER)
         sim.step(zero8, use_item=trigger0)
+        for _ in range(24):  # 0.80s > 0.75s wind-up
+            sim.step(zero8)
         st = sim.export()
         assert st.car_pos[0, 0, 0].item() > 1000.0 and st.car_pos[0, 0, 1].item() > 1200.0, f"Swapper car 0 pos={st.car_pos[0, 0]}"
         assert st.car_pos[0, 1, 0].item() < -900.0 and st.car_pos[0, 1, 1].item() < -1200.0, f"Swapper car 1 pos={st.car_pos[0, 1]}"
 
-        # 11. TORNADO: lifts and swirls nearby ball and opponent upward
-        setup(ball_pos=(400, 0, 150), c0_pos=(0, 0, 17.01), c1_pos=(-500, 0, 17.01), pwr0=PWR_TORNADO)
+        # 11. TORNADO: lifts and swirls nearby ball and opponent upward inside real 400 uu vortex radius
+        setup(ball_pos=(320, 0, 150), c0_pos=(0, 0, 17.01), c1_pos=(-320, 0, 17.01), pwr0=PWR_TORNADO)
         sim.step(zero8, use_item=trigger0)
         for _ in range(25):
             sim.step(zero8)
         st = sim.export()
-        assert st.ball_pos[0, 2].item() > 260.0 and st.ball_vel[0].norm().item() > 500.0, f"Tornado ball effect weak: pos={st.ball_pos[0]}, vel={st.ball_vel[0]}"
-        assert st.car_pos[0, 1, 2].item() > 120.0, f"Tornado should lift opponent car, got z={st.car_pos[0, 1, 2].item()}"
+        assert st.ball_pos[0, 2].item() > 260.0 and st.ball_vel[0].norm().item() > 400.0, f"Tornado ball effect weak: pos={st.ball_pos[0]}, vel={st.ball_vel[0]}"
+        assert st.car_pos[0, 1, 2].item() > 60.0, f"Tornado should lift opponent car, got z={st.car_pos[0, 1, 2].item()}"
     finally:
         sim.close()

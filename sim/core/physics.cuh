@@ -345,12 +345,6 @@ ESIM_HD void ballOnHit(BallState& b, CarState& c, int tick, float extraScale = 1
         const V3 added = (hitDir * relSpeed) * f * extraScale;
         b.velCache = b.velCache + added * UU_TO_BT;
     }
-    if (extraScale > 1.01f) {
-        // Rumble Power Hitter: extra forward kick even on low-relative-speed touches
-        V3 dir = safeNormalized(relPos);
-        dir.z = fmaxf(dir.z, 0.15f);
-        b.velCache = b.velCache + safeNormalized(dir) * (650.f * UU_TO_BT);
-    }
 }
 
 
@@ -662,6 +656,7 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
     struct CB { int n; V3 nrm, pA, pB; float d; } cb[NC];
     struct MRec { int8_t kind, a, b; int8_t isl; } recs[64];
     int nr = 0;
+    bool ballPowerHit = false;
     const float cbThr = fminf(ballThr, K.contactThr);
     for (int u = 0; u < np; u++) {
         const int P = prs[u].a, Q = prs[u].b;
@@ -689,8 +684,9 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
                 d += (ballR - rEff);
             }
             if (d > cbThr) continue;
-            const float extraScale = ((powerHitterMask >> c) & 1u) ? 1.6f : 1.f;
-            ballOnHit(ball, k, tick, extraScale);
+            const bool isPwrHitter = ((powerHitterMask >> c) & 1u) != 0u;
+            if (isPwrHitter) ballPowerHit = true;
+            ballOnHit(ball, k, tick, isPwrHitter ? RMB_POWER_HITTER_SCALE : 1.f);
             const M3 rotT = transpose(k.rot);
             const V3 pA = pB + n * d;
             const V3 locA = mul(rotT, pA - k.pos), locB = pB - ball.pos;
@@ -855,7 +851,8 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
     ESIM_PMARK(9);
     if (ballActive) {
         PBody& B = S.body[0];
-        const V3 v = B.v + B.dLin, w = B.w + B.dAng;
+        const V3 dLin = ballPowerHit ? (B.dLin * RMB_POWER_HITTER_SCALE) : B.dLin;
+        const V3 v = B.v + dLin, w = B.w + B.dAng;
         if (!isZero(B.push) || !isZero(B.turn)) ball.pos = ball.pos + B.push * dt;
         ball.vel = v + B.extF;
         ball.ang = w + B.extT;

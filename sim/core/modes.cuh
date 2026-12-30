@@ -88,8 +88,40 @@ constexpr float DS_HEX_R               = 443.40501f;// 768 / sqrt(3) circumradiu
 constexpr float DS_CHARGE_THRESH_1     = 2500.f;
 constexpr float DS_CHARGE_THRESH_2     = 5000.f;
 
-// Rumble
+// Rumble (calibrated against 262 real 120 Hz Rocket League recordings)
 constexpr float RUMBLE_CHARGE_TIME     = 10.f;
+constexpr float RMB_HAYMAKER_RANGE     = 2300.f;    // max activation distance (uu)
+constexpr float RMB_HAYMAKER_SPEED     = 8600.f;    // spring travel speed (uu/s, offset 180 uu)
+constexpr float RMB_HAYMAKER_BASE_IMP  = 2666.7f;   // static impulse (80,000 / 30 ball mass, uu/s)
+constexpr float RMB_HAYMAKER_CAR_SCALE = 0.834f;    // car vel projection along hit dir
+constexpr float RMB_HAYMAKER_BALL_SCALE= -0.141f;   // ball vel projection along hit dir
+constexpr float RMB_BOOT_RANGE         = 2300.f;    // max activation distance (uu)
+constexpr float RMB_BOOT_SPEED         = 7800.f;    // boot travel speed (uu/s, offset 180 uu)
+constexpr float RMB_BOOT_IMPULSE       = 2450.f;    // kick impulse magnitude (uu/s, clamped by carMaxSpeed)
+constexpr float RMB_BOOT_UP_RATIO      = 0.40f;     // vertical / horizontal kick ratio
+constexpr float RMB_PLUNGER_RANGE      = 2300.f;    // max activation distance (uu)
+constexpr float RMB_PLUNGER_SPEED      = 8500.f;    // plunger travel speed (uu/s, offset 150 uu)
+constexpr float RMB_PLUNGER_PULL       = 2400.f;    // constant pull acceleration toward car (uu/s^2)
+constexpr float RMB_PLUNGER_DUR        = 1.30f;     // active pull duration after attach (s)
+constexpr float RMB_GRAPPLE_RANGE      = 2300.f;    // max activation distance (uu)
+constexpr float RMB_GRAPPLE_SPEED      = 8600.f;    // rope travel speed (uu/s, offset 180 uu)
+constexpr float RMB_GRAPPLE_PULL_SPEED = 2300.f;    // reel speed toward ball (CAR_MAX_SPEED, uu/s)
+constexpr float RMB_GRAPPLE_DUR        = 1.80f;     // max grapple duration (s)
+constexpr float RMB_MAGNET_RANGE       = 1200.f;    // attraction radius (uu)
+constexpr float RMB_MAGNET_ACCEL       = 1850.f;    // plateau pull acceleration (uu/s^2)
+constexpr float RMB_MAGNET_DUR         = 6.0f;      // active duration (s)
+constexpr float RMB_SPIKES_ACTIVE_DUR  = 6.0f;      // unattached spikes duration (s)
+constexpr float RMB_SPIKES_CARRY_DUR   = 4.5f;      // carry duration after ball attaches (s)
+constexpr float RMB_FREEZER_RANGE      = 2300.f;    // max activation distance (uu)
+constexpr float RMB_FREEZER_RAMP_DUR   = 0.50f;     // zero-g linear speed ramp to 0 (s)
+constexpr float RMB_FREEZER_HOLD_DUR   = 3.50f;     // solid frozen hold duration (s; 0.50 + 3.50 = 4.00s)
+constexpr float RMB_SWAPPER_DELAY      = 0.75f;     // exact 90-tick wind-up before swap (s)
+constexpr float RMB_DISRUPTOR_DUR      = 5.0f;      // forced boost duration (s)
+constexpr float RMB_POWER_HITTER_DUR   = 10.0f;     // active duration (s)
+constexpr float RMB_POWER_HITTER_SCALE = 1.65f;     // total ball-hit dv multiplier (measured 1.62-1.67x)
+constexpr float RMB_TORNADO_DUR        = 6.0f;      // active duration (s)
+constexpr float RMB_TORNADO_RADIUS     = 400.f;     // vortex horizontal radius (uu)
+constexpr float RMB_TORNADO_HEIGHT     = 650.f;     // vortex vertical height above car (uu)
 
 // ---------------------------------------------------------------- Runtime Simulation Config (Mutators + Mode)
 struct SimCfg {
@@ -334,17 +366,17 @@ ESIM_HD int dropshotCheckGoal(V3 posBT, float ballRadiusUU)
 ESIM_HD float rumbleDuration(int pwr)
 {
     switch (pwr) {
-        case PWR_SPIKES:       return 4.5f;
-        case PWR_PLUNGER:      return 1.5f;
-        case PWR_HAYMAKER:     return 0.f;    // instant punch
-        case PWR_BOOT:         return 0.f;    // instant kick
-        case PWR_MAGNET:       return 6.0f;
-        case PWR_GRAPPLE:      return 1.8f;
-        case PWR_DISRUPTOR:    return 4.0f;
-        case PWR_FREEZER:      return 4.0f;
-        case PWR_POWER_HITTER: return 10.0f;
-        case PWR_SWAPPER:      return 0.f;    // instant swap
-        case PWR_TORNADO:      return 6.0f;
+        case PWR_SPIKES:       return RMB_SPIKES_ACTIVE_DUR;
+        case PWR_PLUNGER:      return RMB_PLUNGER_DUR;
+        case PWR_HAYMAKER:     return 0.f;
+        case PWR_BOOT:         return 0.f;
+        case PWR_MAGNET:       return RMB_MAGNET_DUR;
+        case PWR_GRAPPLE:      return RMB_GRAPPLE_DUR;
+        case PWR_DISRUPTOR:    return RMB_DISRUPTOR_DUR;
+        case PWR_FREEZER:      return RMB_FREEZER_HOLD_DUR;
+        case PWR_POWER_HITTER: return RMB_POWER_HITTER_DUR;
+        case PWR_SWAPPER:      return RMB_SWAPPER_DELAY;
+        case PWR_TORNADO:      return RMB_TORNADO_DUR;
         default:               return 0.f;
     }
 }

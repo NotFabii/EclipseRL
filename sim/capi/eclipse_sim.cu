@@ -482,7 +482,7 @@ __device__ __forceinline__ void preTickCar(const ArenaView& A, uint32_t* __restr
         ctl.throttle = 1.f;
         ctl.boost = 1;
         ctl.handbrake = 0;
-        if (car.boost < 5.f) car.boost = 5.f;
+        car.boost = 100.f;
     }
 
     // Lightweight proximity check using ONLY positions before reading full ball/other-car state!
@@ -681,7 +681,10 @@ __device__ __forceinline__ void stepFree(const ArenaView& A, uint32_t* __restric
             ldFT(aux.ft, c, i, nSims, car.totalForce, car.totalTorque);
             carIntegrateFree(car, K, cfg);
         }
-        const Controls ctl = loadCtl(ctlIn, i, c, NC);
+        Controls ctl = loadCtl(ctlIn, i, c, NC);
+        if (cfg.mode == MODE_RUMBLE && aux.rmbDisruptTimer && aux.rmbDisruptTimer[(size_t)i * NC + c] > 0.f) {
+            ctl.throttle = 1.f; ctl.boost = 1; ctl.handbrake = 0;
+        }
         carPostTick(car, ctl);
         carFinish(car, cfg);
         padsCheckCar(pads, pt, car, c, K, cfg.mode);
@@ -953,7 +956,10 @@ __device__ __forceinline__ void stepContacts(const ArenaView& A, uint32_t* __res
     int bits = aux.touched[i];
 #pragma unroll
     for (int c = 0; c < NC; c++) {
-        const Controls ctl = loadCtl(ctlIn, i, c, NC);
+        Controls ctl = loadCtl(ctlIn, i, c, NC);
+        if (cfg.mode == MODE_RUMBLE && aux.rmbDisruptTimer && aux.rmbDisruptTimer[(size_t)i * NC + c] > 0.f) {
+            ctl.throttle = 1.f; ctl.boost = 1; ctl.handbrake = 0;
+        }
         carPostTick(cars[c], ctl);
         carFinish(cars[c], cfg);
         padsCheckCar(pads, pt, cars[c], c, K, cfg.mode);
@@ -1180,7 +1186,7 @@ kModePostTickT(uint32_t* __restrict__ g, int nSims, int32_t* __restrict__ goal, 
             return best;
         };
 
-#pragma unroll
+#pragma unroll 1
         for (int c = 0; c < NC; c++) {
             uint8_t pwr = aux.rmbPowerup[base + c];
             float tmr = aux.rmbTimer[base + c];
@@ -1204,26 +1210,132 @@ kModePostTickT(uint32_t* __restrict__ g, int nSims, int32_t* __restrict__ goal, 
             } else if (!act) {
                 const bool trigger = (aux.useItem != nullptr) && (aux.useItem[base + c] != 0);
                 if (trigger) {
+                    const float dBallUU = len(ball.pos - cars[c].pos) * BT_TO_UU;
                     if (pwr == PWR_HAYMAKER) {
-                        V3 dir = safeNormalized(ball.pos - cars[c].pos);
-                        dir.z = fmaxf(dir.z, 0.15f);
-                        ball.vel += safeNormalized(dir) * (2200.f * UU_TO_BT);
-                        ball.sleeping = 0;
-                        freezeT = 0.f;
-                        spikeCar = -1;
+                        if (dBallUU <= RMB_HAYMAKER_RANGE) {
+                            const float travel = fmaxf(0.f, (dBallUU - 180.f) / RMB_HAYMAKER_SPEED);
+                            if (travel <= TICK_DT) {
+                                const V3 dhat = safeNormalized(ball.pos - cars[c].pos);
+                                const float vcD = dot(cars[c].vel * BT_TO_UU, dhat);
+                                const float vbD = dot(ball.vel * BT_TO_UU, dhat);
+                                const float imp = fmaxf(1000.f, RMB_HAYMAKER_BASE_IMP + RMB_HAYMAKER_CAR_SCALE * vcD + RMB_HAYMAKER_BALL_SCALE * vbD);
+                                ball.vel += dhat * (imp * UU_TO_BT);
+                                ball.sleeping = 0; freezeT = 0.f; spikeCar = -1; ballDirty = true;
+                                pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
+                            } else {
+                                act = 2; tmr = travel;
+                            }
+                        }
+                    } else if (pwr == PWR_BOOT) {
+                        const int opp = findClosestOpp(c);
+                        if (opp >= 0) {
+                            const float dOppUU = len(cars[opp].pos - cars[c].pos) * BT_TO_UU;
+                            if (dOppUU <= RMB_BOOT_RANGE) {
+                                const float travel = fmaxf(0.f, (dOppUU - 180.f) / RMB_BOOT_SPEED);
+                                if (travel <= TICK_DT) {
+                                    const V3 dp = cars[opp].pos - cars[c].pos;
+                                    const V3 dxy = safeNormalized(v3(dp.x, dp.y, 0.f));
+                                    const V3 dir = safeNormalized(dxy + v3(0.f, 0.f, RMB_BOOT_UP_RATIO));
+                                    cars[opp].vel += dir * (RMB_BOOT_IMPULSE * UU_TO_BT);
+                                    cars[opp].ang = cross(v3(0.f, 0.f, 1.f), dxy) * CAR_MAX_ANG_SPEED;
+                                    cars[opp].onGround = 0;
+                                    carsDirty = true;
+                                    pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
+                                } else {
+                                    act = 2; tmr = travel;
+                                }
+                            }
+                        }
+                    } else if (pwr == PWR_SWAPPER) {
+                        const int opp = findClosestOpp(c);
+                        if (opp >= 0) {
+                            act = 2;
+                            tmr = RMB_SWAPPER_DELAY;
+                        }
+                    } else if (pwr == PWR_DISRUPTOR) {
+                        const int opp = findClosestOpp(c);
+                        if (opp >= 0) {
+                            aux.rmbDisruptTimer[base + opp] = RMB_DISRUPTOR_DUR;
+                            cars[opp].boost = 100.f;
+                            carsDirty = true;
+                            act = 1;
+                            tmr = RMB_DISRUPTOR_DUR;
+                        }
+                    } else if (pwr == PWR_FREEZER) {
+                        if (dBallUU <= RMB_FREEZER_RANGE) {
+                            spikeCar = -1;
+                            act = 2;
+                            tmr = RMB_FREEZER_RAMP_DUR;
+                        }
+                    } else if (pwr == PWR_PLUNGER) {
+                        if (dBallUU <= RMB_PLUNGER_RANGE) {
+                            const float travel = fmaxf(0.f, (dBallUU - 150.f) / RMB_PLUNGER_SPEED);
+                            if (travel <= TICK_DT) {
+                                const V3 u = safeNormalized(cars[c].pos - ball.pos);
+                                const float bSpd = len(ball.vel);
+                                const float vAway = fmaxf(0.f, -dot(ball.vel, u));
+                                if (bSpd > 1e-4f && vAway > 0.f) ball.vel = ball.vel * fmaxf(0.f, 1.f - vAway / bSpd);
+                                ball.vel += u * (RMB_PLUNGER_PULL * UU_TO_BT * TICK_DT);
+                                ball.sleeping = 0; freezeT = 0.f; spikeCar = -1; ballDirty = true;
+                                act = 1; tmr = RMB_PLUNGER_DUR;
+                            } else {
+                                act = 2; tmr = travel;
+                            }
+                        }
+                    } else if (pwr == PWR_GRAPPLE) {
+                        if (dBallUU <= RMB_GRAPPLE_RANGE) {
+                            const float travel = fmaxf(0.f, (dBallUU - 180.f) / RMB_GRAPPLE_SPEED);
+                            if (travel <= TICK_DT) {
+                                act = 1; tmr = RMB_GRAPPLE_DUR;
+                            } else {
+                                act = 2; tmr = travel;
+                            }
+                        }
+                    } else {
+                        act = 1;
+                        tmr = rumbleDuration(pwr);
+                    }
+                }
+            } else if (act == 2) {
+                // In-flight projectile / wind-up phase (Haymaker, Boot, Swapper, Plunger, Grapple, Freezer ramp)
+                tmr -= TICK_DT;
+                if (pwr == PWR_FREEZER) {
+                    if (anyTouch) {
+                        pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
+                    } else if (tmr <= 0.f) {
+                        freezeT = RMB_FREEZER_HOLD_DUR;
+                        ball.vel = zero3(); ball.ang = zero3(); ball.sleeping = 1;
+                        spikeCar = -1; ballDirty = true;
+                        act = 1; tmr = RMB_FREEZER_HOLD_DUR;
+                    } else {
+                        // Zero-gravity linear speed deceleration to 0 over exact 0.50s ramp (measured in real RL!)
+                        ball.vel.z -= cfg.gravity * UU_TO_BT * TICK_DT;
+                        const float s = fmaxf(0.f, tmr / (tmr + TICK_DT));
+                        ball.vel = ball.vel * s;
+                        ball.ang = ball.ang * s;
                         ballDirty = true;
+                    }
+                } else if (tmr <= 0.f) {
+                    if (pwr == PWR_HAYMAKER) {
+                        const V3 dhat = safeNormalized(ball.pos - cars[c].pos);
+                        const float vcD = dot(cars[c].vel * BT_TO_UU, dhat);
+                        const float vbD = dot(ball.vel * BT_TO_UU, dhat);
+                        const float imp = fmaxf(1000.f, RMB_HAYMAKER_BASE_IMP + RMB_HAYMAKER_CAR_SCALE * vcD + RMB_HAYMAKER_BALL_SCALE * vbD);
+                        ball.vel += dhat * (imp * UU_TO_BT);
+                        ball.sleeping = 0; freezeT = 0.f; spikeCar = -1; ballDirty = true;
                         pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
                     } else if (pwr == PWR_BOOT) {
                         const int opp = findClosestOpp(c);
                         if (opp >= 0) {
-                            V3 dir = safeNormalized(cars[opp].pos - cars[c].pos);
-                            dir.z += 0.5f;
-                            cars[opp].vel += safeNormalized(dir) * (1800.f * UU_TO_BT);
-                            cars[opp].ang += v3(3.f, -2.5f, 2.f);
+                            const V3 dp = cars[opp].pos - cars[c].pos;
+                            const V3 dxy = safeNormalized(v3(dp.x, dp.y, 0.f));
+                            const V3 dir = safeNormalized(dxy + v3(0.f, 0.f, RMB_BOOT_UP_RATIO));
+                            cars[opp].vel += dir * (RMB_BOOT_IMPULSE * UU_TO_BT);
+                            cars[opp].ang = cross(v3(0.f, 0.f, 1.f), dxy) * CAR_MAX_ANG_SPEED;
                             cars[opp].onGround = 0;
                             carsDirty = true;
-                            pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
                         }
+                        pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
                     } else if (pwr == PWR_SWAPPER) {
                         const int opp = findClosestOpp(c);
                         if (opp >= 0) {
@@ -1233,31 +1345,26 @@ kModePostTickT(uint32_t* __restrict__ g, int nSims, int32_t* __restrict__ goal, 
                             cars[opp].pos = tp; cars[opp].vel = tv; cars[opp].ang = ta; cars[opp].rot = tr;
                             forgetContacts<NC>(aux, i, nSims);
                             carsDirty = true;
-                            pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
                         }
-                    } else if (pwr == PWR_DISRUPTOR) {
-                        const int opp = findClosestOpp(c);
-                        if (opp >= 0) {
-                            aux.rmbDisruptTimer[base + opp] = rumbleDuration(PWR_DISRUPTOR);
-                            act = 1;
-                            tmr = rumbleDuration(PWR_DISRUPTOR);
-                        }
-                    } else if (pwr == PWR_FREEZER) {
-                        freezeT = rumbleDuration(PWR_FREEZER);
-                        ball.vel = zero3(); ball.ang = zero3(); ball.sleeping = 1;
-                        spikeCar = -1;
-                        ballDirty = true;
-                        act = 1;
-                        tmr = rumbleDuration(PWR_FREEZER);
+                        pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
+                    } else if (pwr == PWR_PLUNGER) {
+                        const V3 u = safeNormalized(cars[c].pos - ball.pos);
+                        const float bSpd = len(ball.vel);
+                        const float vAway = fmaxf(0.f, -dot(ball.vel, u));
+                        if (bSpd > 1e-4f && vAway > 0.f) ball.vel = ball.vel * fmaxf(0.f, 1.f - vAway / bSpd);
+                        ball.vel += u * (RMB_PLUNGER_PULL * UU_TO_BT * TICK_DT);
+                        ball.sleeping = 0; freezeT = 0.f; spikeCar = -1; ballDirty = true;
+                        act = 1; tmr = RMB_PLUNGER_DUR;
+                    } else if (pwr == PWR_GRAPPLE) {
+                        act = 1; tmr = RMB_GRAPPLE_DUR;
                     } else {
-                        act = 1;
-                        tmr = rumbleDuration(pwr);
+                        pwr = PWR_NONE; act = 0; tmr = RUMBLE_CHARGE_TIME;
                     }
                 }
             } else {
                 tmr -= TICK_DT;
                 if (pwr == PWR_SPIKES) {
-                    const float attachR = K.boundingR + cfg.ballR_BT() + 45.f * UU_TO_BT;
+                    const float attachR = K.boundingR + cfg.ballR_BT() + 5.f * UU_TO_BT;
                     if (spikeCar == c) {
                         const V3 locOff = v3(aux.rmbSpikeOff[(size_t)i * 3 + 0],
                                              aux.rmbSpikeOff[(size_t)i * 3 + 1],
@@ -1271,8 +1378,10 @@ kModePostTickT(uint32_t* __restrict__ g, int nSims, int32_t* __restrict__ goal, 
                     } else if (spikeCar < 0) {
                         const V3 d = ball.pos - cars[c].pos;
                         const float dist = len(d);
-                        if (dist <= attachR) {
+                        if (cars[c].ballTouchTick == tick - 1 || dist <= attachR) {
                             spikeCar = (int8_t)c;
+                            act = 3;
+                            tmr = RMB_SPIKES_CARRY_DUR;
                             V3 locOff = mulT(cars[c].rot, d);
                             const float minOff = K.halfExt.x + cfg.ballR_BT() * 0.7f;
                             if (len(locOff) < 1e-3f) locOff = v3(minOff, 0.f, 0.f);
@@ -1286,41 +1395,47 @@ kModePostTickT(uint32_t* __restrict__ g, int nSims, int32_t* __restrict__ goal, 
                         }
                     }
                 } else if (pwr == PWR_PLUNGER) {
-                    const V3 d = cars[c].pos - ball.pos;
-                    const float dist = len(d);
-                    if (dist > 1e-3f && dist < 3500.f * UU_TO_BT) {
-                        ball.vel += (d * (1.f / dist)) * (4200.f * UU_TO_BT * TICK_DT);
-                        ball.sleeping = 0; freezeT = 0.f; ballDirty = true;
+                    if (cars[c].ballTouchTick == tick - 1) {
+                        tmr = 0.f;
+                    } else {
+                        const V3 d = cars[c].pos - ball.pos;
+                        const float dist = len(d);
+                        if (dist > 1e-3f && dist < 3500.f * UU_TO_BT) {
+                            ball.vel += (d * (1.f / dist)) * (RMB_PLUNGER_PULL * UU_TO_BT * TICK_DT);
+                            ball.sleeping = 0; freezeT = 0.f; ballDirty = true;
+                        }
                     }
                 } else if (pwr == PWR_MAGNET) {
                     const V3 d = cars[c].pos - ball.pos;
-                    const float dist = len(d);
-                    if (dist > 1e-3f && dist < 1800.f * UU_TO_BT) {
-                        const float str = 3000.f * (1.f - 0.35f * (dist / (1800.f * UU_TO_BT)));
-                        ball.vel += (d * (1.f / dist)) * (str * UU_TO_BT * TICK_DT);
+                    const float distUU = len(d) * BT_TO_UU;
+                    if (distUU > 10.f && distUU < RMB_MAGNET_RANGE) {
+                        const float ramp = fminf(1.f, fmaxf(0.f, (distUU - 93.f) / 280.f));
+                        const float str = RMB_MAGNET_ACCEL * ramp;
+                        ball.vel += (d * (1.f / (distUU * UU_TO_BT))) * (str * UU_TO_BT * TICK_DT);
                         ball.sleeping = 0; freezeT = 0.f; ballDirty = true;
                     }
                 } else if (pwr == PWR_GRAPPLE) {
                     const V3 d = ball.pos - cars[c].pos;
                     const float dist = len(d);
-                    if (dist < K.boundingR + cfg.ballR_BT() + 35.f * UU_TO_BT) {
+                    if (cars[c].ballTouchTick == tick - 1 || dist < K.boundingR + cfg.ballR_BT() + 25.f * UU_TO_BT) {
                         tmr = 0.f;
                     } else if (dist > 1e-3f) {
-                        const V3 targetV = (d * (1.f / dist)) * (2000.f * UU_TO_BT);
-                        cars[c].vel = cars[c].vel + (targetV - cars[c].vel) * fminf(12.f * TICK_DT, 1.f);
+                        cars[c].vel = (d * (1.f / dist)) * (RMB_GRAPPLE_PULL_SPEED * UU_TO_BT);
+                        cars[c].onGround = 0;
                         carsDirty = true;
                     }
                 } else if (pwr == PWR_TORNADO) {
-                    const float radBT = 1400.f * UU_TO_BT;
                     const V3 upAxis = col2(cars[c].rot);
-                    // Vortex on ball
+                    // Vortex on ball (real RL cylinder: r_xy <= 400 uu, -100 <= z_rel <= 650 uu)
                     {
-                        const V3 off = ball.pos - cars[c].pos;
-                        const float dist = len(off);
-                        if (dist > 1e-3f && dist < radBT) {
-                            const V3 inward = (-off) * (1.f / dist);
-                            const V3 tang = safeNormalized(cross(upAxis, off));
-                            ball.vel += (inward * 1400.f + tang * 2200.f + v3(0.f, 0.f, 1600.f)) * (UU_TO_BT * TICK_DT);
+                        const V3 offUU = (ball.pos - cars[c].pos) * BT_TO_UU;
+                        const float rxy = sqrtf(offUU.x * offUU.x + offUU.y * offUU.y);
+                        if (rxy > 1.f && rxy <= RMB_TORNADO_RADIUS && offUU.z >= -100.f && offUU.z <= RMB_TORNADO_HEIGHT) {
+                            const V3 rHat = v3(-offUU.x / rxy, -offUU.y / rxy, 0.f);
+                            const V3 tHat = v3(-offUU.y / rxy, offUU.x / rxy, 0.f);
+                            const float aIn = (rxy > 320.f) ? 1550.f : 2400.f;
+                            const float aUp = (offUU.z < 360.f) ? 1430.f : 350.f;
+                            ball.vel += (rHat * aIn + tHat * 800.f + v3(0.f, 0.f, aUp)) * (UU_TO_BT * TICK_DT);
                             ball.ang += upAxis * (6.f * TICK_DT);
                             ball.sleeping = 0; freezeT = 0.f; ballDirty = true;
                         }
@@ -1328,13 +1443,16 @@ kModePostTickT(uint32_t* __restrict__ g, int nSims, int32_t* __restrict__ goal, 
                     // Vortex on opposing cars
                     for (int o = 0; o < NC; o++) {
                         if (o == c || cars[o].team == cars[c].team || cars[o].isDemoed) continue;
-                        const V3 off = cars[o].pos - cars[c].pos;
-                        const float dist = len(off);
-                        if (dist > 1e-3f && dist < radBT) {
-                            const V3 inward = (-off) * (1.f / dist);
-                            const V3 tang = safeNormalized(cross(upAxis, off));
-                            cars[o].vel += (inward * 1100.f + tang * 1800.f + v3(0.f, 0.f, 1400.f)) * (UU_TO_BT * TICK_DT);
-                            cars[o].ang += v3(2.f, 2.f, 4.f) * TICK_DT;
+                        const V3 offUU = (cars[o].pos - cars[c].pos) * BT_TO_UU;
+                        const float rxy = sqrtf(offUU.x * offUU.x + offUU.y * offUU.y);
+                        if (rxy > 1.f && rxy <= RMB_TORNADO_RADIUS && offUU.z >= -100.f && offUU.z <= RMB_TORNADO_HEIGHT) {
+                            const V3 rHat = v3(-offUU.x / rxy, -offUU.y / rxy, 0.f);
+                            const V3 tHat = v3(-offUU.y / rxy, offUU.x / rxy, 0.f);
+                            const float aIn = (rxy > 320.f) ? 1400.f : 2400.f;
+                            const float aUp = cars[o].onGround ? 1400.f : 480.f;
+                            cars[o].vel += (rHat * aIn + tHat * 810.f + v3(0.f, 0.f, aUp)) * (UU_TO_BT * TICK_DT);
+                            cars[o].ang += v3(1.5f, 1.5f, 3.5f) * TICK_DT;
+                            cars[o].onGround = 0;
                             carsDirty = true;
                         }
                     }
@@ -1699,7 +1817,7 @@ __global__ void kExportModeState(int nSims, int nCars, Aux aux, SimCfg cfg,
         for (int c = 0; c < nCars; c++) {
             if (powerupOut) powerupOut[base + c] = aux.rmbPowerup ? (int32_t)aux.rmbPowerup[base + c] : 0;
             if (powerupTimerOut) powerupTimerOut[base + c] = aux.rmbTimer ? aux.rmbTimer[base + c] : 0.f;
-            if (powerupActiveOut) powerupActiveOut[base + c] = aux.rmbActive ? aux.rmbActive[base + c] : 0;
+            if (powerupActiveOut) powerupActiveOut[base + c] = (aux.rmbActive && aux.rmbActive[base + c] != 0) ? 1 : 0;
         }
     }
 }
