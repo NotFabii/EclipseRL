@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from eclipse_rl import Env, OpponentPool, PPO, PPOConfig, Starts, TrainLog, find_sims, init_distributed  # noqa: E402
 from eclipse_rl.env import BACK_WALL_Y, BALL_MAX_SPEED, CAR_MAX_SPEED, GOAL_HEIGHT  # noqa: E402
+from eclipse_rl.modes_rl import MODE_DEFAULT_TEAM_SIZE, ModeEnv, make_mode_preset  # noqa: E402
 from eclipse_rl.sim import State  # noqa: E402
 
 
@@ -352,7 +353,7 @@ def cosine_decay(steps: int, start: float, end: float, decay_steps: int) -> floa
 
 def apply_schedules(
     ppo: PPO,
-    rewards: list[StarterReward],
+    rewards: list,
     lr_start: float,
     lr_end: float,
     lr_decay_steps: int,
@@ -361,15 +362,80 @@ def apply_schedules(
     lr = cosine_decay(ppo.total_steps, lr_start, lr_end, lr_decay_steps)
     for g in ppo.opt.param_groups:
         g["lr"] = lr
-    vel_w = rewards[0].w_vel_end
+    vel_w = getattr(rewards[0], "w_vel_end", 0.0) if rewards else 0.0
     for r in rewards:
-        vel_w = r.set_step(ppo.total_steps)
+        if hasattr(r, "set_step"):
+            vel_w = r.set_step(ppo.total_steps)
     return lr, vel_w
+
+
+def build_envs_for_mode(
+    game_mode: str,
+    meshes: str,
+    n_sims: int,
+    team_sizes: list[int],
+    *,
+    tick_skip: int = 8,
+    timeout_seconds: float = 300.0,
+    no_touch_seconds: float = 0.0,
+    body: str = "octane",
+    seed: int = 0,
+    rank: int = 0,
+    starts: Starts | None = None,
+    gamma: float = 0.99,
+    vel_decay_steps: int = 60_000_000,
+) -> list[Env]:
+    """Build training environments for ``game_mode``.
+
+    ``soccar`` uses the exact v3.0.1 ``Env`` + ``StarterReward`` defaults; Extra Modes wire
+    ``make_mode_preset(game_mode)`` (``ModeObs``, mode-specific reward, and ``RumbleAction`` for ``rumble``).
+    """
+    if game_mode == "soccar":
+        return [
+            Env(
+                meshes,
+                n_sims,
+                team_size=m,
+                tick_skip=tick_skip,
+                timeout_seconds=timeout_seconds,
+                no_touch_seconds=no_touch_seconds,
+                body=body,
+                seed=seed + 1000 * m + 100_003 * rank,
+                starts=starts,
+                reward_fn=StarterReward(gamma=gamma, vel_decay_steps=vel_decay_steps),
+            )
+            for m in team_sizes
+        ]
+
+    envs: list[Env] = []
+    for m in team_sizes:
+        mp = make_mode_preset(game_mode, max_team_size=max(3, m), tick_skip=tick_skip)
+        envs.append(
+            ModeEnv(
+                meshes,
+                n_sims,
+                team_size=m,
+                tick_skip=mp.tick_skip,
+                timeout_seconds=timeout_seconds,
+                no_touch_seconds=no_touch_seconds,
+                body=body,
+                seed=seed + 1000 * m + 100_003 * rank,
+                starts=starts,
+                obs_builder=mp.obs,
+                action_parser=mp.action_parser,
+                reward_fn=mp.reward,
+                **mp.extra_kwargs,
+            )
+        )
+    return envs
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--meshes", required=True, help="folder with the dumped Soccar collision meshes (.cmf)")
+    ap.add_argument("--mode", default="soccar",
+                    choices=("soccar", "hoops", "dropshot", "snowday", "heatseeker", "rumble"),
+                    help="game mode (default: soccar)")
     ap.add_argument("--preset", choices=tuple(PRESETS), default="balanced",
                     help="pre-tuned training profile (default: balanced)")
     ap.add_argument("--sims", default="auto", help="matches per mode and GPU, or 'auto' to pick the fastest")
@@ -415,7 +481,8 @@ def main():
         ap.error("--save-every must be at least 1")
 
     preset = PRESETS[args.preset]
-    modes_str = args.modes if args.modes is not None else preset.modes
+    default_modes_str = preset.modes if args.mode == "soccar" else str(MODE_DEFAULT_TEAM_SIZE[args.mode])
+    modes_str = args.modes if args.modes is not None else default_modes_str
     try:
         modes = [int(m.strip()) for m in modes_str.split(",") if m.strip()]
         if not modes or any(m not in (1, 2, 3) for m in modes):
@@ -438,7 +505,8 @@ def main():
         except ValueError as e:
             ap.error(f"invalid --lr-decay-steps {args.lr_decay_steps!r}: {e}")
 
-    starts_str = preset.starts if args.starts is None else (None if args.starts.strip().lower() in ("", "none") else args.starts)
+    default_starts = preset.starts if args.mode == "soccar" else None
+    starts_str = default_starts if args.starts is None else (None if args.starts.strip().lower() in ("", "none") else args.starts)
     try:
         starts = Starts.parse(starts_str) if starts_str else None
     except ValueError as e:
@@ -479,21 +547,21 @@ def main():
     old_opponents = preset.old_opponents if args.old_opponents is None else args.old_opponents
 
     def make_envs(n_sims: int) -> list[Env]:
-        return [
-            Env(
-                args.meshes,
-                n_sims,
-                team_size=m,
-                tick_skip=args.tick_skip,
-                timeout_seconds=timeout,
-                no_touch_seconds=no_touch,
-                body=args.body,
-                seed=args.seed + 1000 * m + 100_003 * dist.rank,
-                starts=starts,
-                reward_fn=StarterReward(gamma=cfg.gamma, vel_decay_steps=preset.vel_decay_steps),
-            )
-            for m in modes
-        ]
+        return build_envs_for_mode(
+            args.mode,
+            args.meshes,
+            n_sims,
+            modes,
+            tick_skip=args.tick_skip,
+            timeout_seconds=timeout,
+            no_touch_seconds=no_touch,
+            body=args.body,
+            seed=args.seed,
+            rank=dist.rank,
+            starts=starts,
+            gamma=cfg.gamma,
+            vel_decay_steps=preset.vel_decay_steps,
+        )
 
     if args.sims == "auto":
         report = (lambda n, sps: print(f"{n:6d} matches per mode: {sps:>9,.0f} steps/s", flush=True)) if dist.is_main else None
@@ -525,8 +593,8 @@ def main():
         log = TrainLog(args.out, ppo.iteration, args.tensorboard)
         params = sum(p.numel() for p in ppo.net.parameters())
         print(
-            f"starter_bot ({args.preset})  modes {modes}  sims {sims}/mode  {dist.world_size} GPU(s)  "
-            f"agents {sum(e.n_agents for e in envs):,}/GPU  horizon {ppo.horizon}  "
+            f"starter_bot ({args.preset}, mode={args.mode})  team_sizes {modes}  sims {sims}/mode  "
+            f"{dist.world_size} GPU(s)  agents {sum(e.n_agents for e in envs):,}/GPU  horizon {ppo.horizon}  "
             f"hidden {cfg.hidden} ({params:,} params)",
             flush=True,
         )
