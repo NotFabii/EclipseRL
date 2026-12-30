@@ -134,6 +134,16 @@
         <span>Benchmarks &amp; Logs</span>
         <kbd class="kbd-hint">5</kbd>
       </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="studio" id="nav-studio">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 5h12M4 10h12M4 15h12"/>
+          <circle cx="8" cy="5" r="1.8" fill="currentColor"/>
+          <circle cx="13" cy="10" r="1.8" fill="currentColor"/>
+          <circle cx="7" cy="15" r="1.8" fill="currentColor"/>
+        </svg>
+        <span>Studio</span>
+        <kbd class="kbd-hint">6</kbd>
+      </button>
     </nav>
 
     <!-- ================================================================ MAIN WORKSPACE -->
@@ -683,6 +693,34 @@
               </div>
             </div>
 
+            <!-- Studio Recipes (Reward & State Setter JSON) -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Studio Reward &amp; State Recipes</h3>
+                  <p class="card-subtitle">Attach custom JSON recipes exported from the Reward &amp; State Setter Studio</p>
+                </div>
+                <span class="badge badge-slate" id="studio-recipes-badge">Default</span>
+              </div>
+
+              <div class="form-row-2">
+                <div class="field">
+                  <div class="field-label-row">
+                    <label for="cfg-reward-recipe">Reward Recipe (<code>--reward-recipe</code>)</label>
+                    <button type="button" class="studio-link-btn" id="btn-open-reward-studio">Open in Studio &rarr;</button>
+                  </div>
+                  <input type="text" id="cfg-reward-recipe" class="text-input mono" placeholder="Optional path to exported reward recipe .json">
+                </div>
+                <div class="field">
+                  <div class="field-label-row">
+                    <label for="cfg-state-recipe">State Recipe (<code>--state-recipe</code>)</label>
+                    <button type="button" class="studio-link-btn" id="btn-open-state-studio">Open in Studio &rarr;</button>
+                  </div>
+                  <input type="text" id="cfg-state-recipe" class="text-input mono" placeholder="Optional path to exported state setter recipe .json">
+                </div>
+              </div>
+            </div>
+
             <!-- Start Situation Mix -->
             <div class="card">
               <div class="card-header">
@@ -1092,15 +1130,359 @@
           </div>
         </div>
       </section>
+
+      <!-- ============================================================ TAB 6: REWARD & STATE SETTER STUDIO -->
+      <section class="tab-panel" id="tab-studio" role="tabpanel" aria-labelledby="nav-studio">
+        <!-- Studio Sub-Tab Header -->
+        <div class="card studio-header-card">
+          <div class="studio-header-row">
+            <div class="studio-header-left">
+              <div class="segmented studio-subtabs" id="studio-subtab-pills" role="tablist" aria-label="Studio Mode">
+                <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-studio-subtab="reward" id="subtab-reward-btn">
+                  Reward Studio
+                </button>
+                <button type="button" class="seg-btn" role="tab" aria-selected="false" data-studio-subtab="state" id="subtab-state-btn">
+                  State Setter Studio
+                </button>
+              </div>
+              <span class="studio-header-hint" id="studio-header-hint">
+                Build weighted rewards from real EclipseRL components, test live scenarios &amp; verify Blue/Orange symmetry.
+              </span>
+            </div>
+            <div class="studio-header-right">
+              <span class="badge badge-slate" id="studio-catalog-badge">Loading Catalog...</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- ======================================================== SUB-TAB A: REWARD STUDIO -->
+        <div class="studio-workspace active" id="studio-panel-reward">
+          <!-- LEFT COLUMN: REWARD POOL -->
+          <aside class="card studio-col studio-pool-col">
+            <div class="studio-col-head">
+              <div>
+                <h3 class="card-title">Reward Pool</h3>
+                <p class="card-subtitle">Built-in &amp; saved reward presets</p>
+              </div>
+              <div class="studio-col-head-actions">
+                <input type="file" id="rs-import-file" accept=".json,application/json" class="hidden">
+                <button type="button" class="btn btn-secondary btn-sm" id="rs-btn-import" title="Import Reward Recipe JSON">Import JSON</button>
+              </div>
+            </div>
+
+            <div class="studio-search-wrap">
+              <input type="search" id="rs-pool-search" class="text-input input-sm" placeholder="Search presets, tags, components...">
+            </div>
+
+            <div class="studio-filter-pills" id="rs-pool-filters">
+              <button type="button" class="chip-btn active" data-filter="all">All</button>
+              <button type="button" class="chip-btn" data-filter="core">Core</button>
+              <button type="button" class="chip-btn" data-filter="mechanics">Mechanics</button>
+              <button type="button" class="chip-btn" data-filter="defense">Defense</button>
+              <button type="button" class="chip-btn" data-filter="extra_modes">Extra Modes</button>
+              <button type="button" class="chip-btn" data-filter="saved">Saved</button>
+            </div>
+
+            <div class="studio-scroll-list" id="rs-pool-list">
+              <div class="studio-empty-state">Loading reward presets...</div>
+            </div>
+          </aside>
+
+          <!-- CENTER COLUMN: CLICKABLE REWARD CREATOR -->
+          <section class="card studio-col studio-creator-col">
+            <div class="studio-action-bar">
+              <div class="studio-name-field">
+                <label for="rs-recipe-name" class="sr-only">Reward Preset Name</label>
+                <input type="text" id="rs-recipe-name" class="text-input" placeholder="Preset name (e.g. Balanced 2v2 Custom)" value="Custom Reward Recipe">
+              </div>
+              <div class="studio-action-btns">
+                <button type="button" class="btn btn-secondary btn-sm" id="rs-btn-save" title="Save current recipe to Pool">Save to Pool</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="rs-btn-codegen" title="Generate runnable Python code">Copy Python Code</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="rs-btn-export-json" title="Download recipe as JSON">Export JSON</button>
+                <button type="button" class="btn btn-primary btn-sm" id="rs-btn-use-launch" title="Export recipe and attach to Launch Tab">Use in Launch Tab</button>
+              </div>
+            </div>
+
+            <!-- + Add Reward Clickable Chip Palette -->
+            <div class="studio-palette-box">
+              <div class="studio-palette-head">
+                <span class="tune-section-label">+ Add Reward Component</span>
+                <div class="studio-palette-cats" id="rs-palette-cats">
+                  <button type="button" class="chip-btn active" data-cat="all">All</button>
+                </div>
+              </div>
+              <div class="studio-chip-palette" id="rs-palette">
+                <span class="studio-muted-note">Loading catalog components...</span>
+              </div>
+            </div>
+
+            <!-- Active Components List -->
+            <div class="studio-section-bar">
+              <span class="tune-section-label">Active Recipe Components (<span id="rs-active-count">0</span>)</span>
+              <div class="studio-section-bar-right">
+                <span class="mono-stat studio-weight-sum" id="rs-weight-sum">&Sigma;|w| = 0.00</span>
+                <button type="button" class="chip-btn" id="rs-btn-clear">Clear All</button>
+              </div>
+            </div>
+
+            <div class="studio-scroll-list studio-components-stack" id="rs-components-list">
+              <div class="studio-empty-state">Click any reward chip above or load a preset from the Reward Pool to begin.</div>
+            </div>
+          </section>
+
+          <!-- RIGHT COLUMN: LIVE REWARD TESTER -->
+          <aside class="card studio-col studio-tester-col">
+            <div class="studio-col-head">
+              <div>
+                <h3 class="card-title">Live Reward Tester</h3>
+                <p class="card-subtitle">Real EclipseRL reward evaluation on physics scenarios</p>
+              </div>
+              <div class="studio-col-head-actions">
+                <select id="rs-test-team-size" class="select-control select-sm" aria-label="Test team size">
+                  <option value="1">1v1</option>
+                  <option value="2" selected>2v2</option>
+                  <option value="3">3v3</option>
+                </select>
+                <button type="button" class="btn btn-primary btn-sm" id="rs-btn-run-test">Run Test</button>
+              </div>
+            </div>
+
+            <!-- Scenario Pills -->
+            <div class="studio-scenario-pills" id="rs-scenario-pills">
+              <button type="button" class="chip-btn active" data-scenario="shot_and_goal">Shot &amp; Goal</button>
+              <button type="button" class="chip-btn" data-scenario="aerial_touch">Aerial Touch</button>
+              <button type="button" class="chip-btn" data-scenario="kickoff_sprint">Kickoff</button>
+              <button type="button" class="chip-btn" data-scenario="defensive_save">Defensive Save</button>
+              <button type="button" class="chip-btn" data-scenario="boost_farm">Boost Farm</button>
+              <button type="button" class="chip-btn" data-scenario="own_goal">Own Goal</button>
+              <button type="button" class="chip-btn" data-scenario="demolition">Demo</button>
+              <button type="button" class="chip-btn" data-scenario="wall_clear">Wall Clear</button>
+            </div>
+
+            <!-- Health & Symmetry Strip -->
+            <div class="studio-health-grid" id="rs-health-bar">
+              <div class="studio-health-tile">
+                <span class="est-stat-label">Blue / Orange Symmetry</span>
+                <div class="studio-health-val-row">
+                  <span class="badge badge-slate" id="rs-sym-badge">Pending</span>
+                  <span class="mono-stat" id="rs-sym-diff">--</span>
+                </div>
+              </div>
+              <div class="studio-health-tile">
+                <span class="est-stat-label">Blue Net Reward</span>
+                <div class="studio-health-num accent-cyan" id="rs-blue-total">--</div>
+              </div>
+              <div class="studio-health-tile">
+                <span class="est-stat-label">Orange Net Reward</span>
+                <div class="studio-health-num accent-orange" id="rs-orange-total">--</div>
+              </div>
+            </div>
+
+            <!-- Diagnostics / Dominance Warnings -->
+            <div class="studio-warnings-panel hidden" id="rs-warnings-box">
+              <div class="studio-warnings-head">Diagnostics &amp; Dominance Warnings</div>
+              <ul class="studio-warnings-list" id="rs-warnings-list"></ul>
+            </div>
+
+            <!-- Per-Tick Component Chart -->
+            <div class="studio-chart-block">
+              <div class="studio-chart-head">
+                <span class="tune-section-label">Per-Tick Reward Components</span>
+                <span class="mono-stat" id="rs-test-status">Ready</span>
+              </div>
+              <div class="chart-legend studio-chart-legend" id="rs-tick-legend"></div>
+              <div class="studio-canvas-wrap">
+                <canvas id="rs-tick-chart"></canvas>
+              </div>
+            </div>
+
+            <!-- Contribution Share Bar Chart -->
+            <div class="studio-chart-block">
+              <div class="studio-chart-head">
+                <span class="tune-section-label">Contribution Share (% Magnitude)</span>
+                <span class="mono-stat" id="rs-share-meta">Signed Total</span>
+              </div>
+              <div class="studio-share-canvas-wrap">
+                <canvas id="rs-share-chart"></canvas>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <!-- ======================================================== SUB-TAB B: STATE SETTER STUDIO -->
+        <div class="studio-workspace" id="studio-panel-state">
+          <!-- LEFT COLUMN: STATE POOL -->
+          <aside class="card studio-col studio-pool-col">
+            <div class="studio-col-head">
+              <div>
+                <h3 class="card-title">State Setter Pool</h3>
+                <p class="card-subtitle">Built-in &amp; saved training reset presets</p>
+              </div>
+              <div class="studio-col-head-actions">
+                <input type="file" id="ss-import-file" accept=".json,application/json" class="hidden">
+                <button type="button" class="btn btn-secondary btn-sm" id="ss-btn-import" title="Import State Recipe JSON">Import JSON</button>
+              </div>
+            </div>
+
+            <div class="studio-search-wrap">
+              <input type="search" id="ss-pool-search" class="text-input input-sm" placeholder="Search state presets, drills...">
+            </div>
+
+            <div class="studio-filter-pills" id="ss-pool-filters">
+              <button type="button" class="chip-btn active" data-filter="all">All</button>
+              <button type="button" class="chip-btn" data-filter="builtin">Built-in</button>
+              <button type="button" class="chip-btn" data-filter="saved">Saved</button>
+            </div>
+
+            <div class="studio-scroll-list" id="ss-pool-list">
+              <div class="studio-empty-state">Loading state setter presets...</div>
+            </div>
+          </aside>
+
+          <!-- CENTER COLUMN: CLICKABLE STATE CREATOR -->
+          <section class="card studio-col studio-creator-col">
+            <div class="studio-action-bar">
+              <div class="studio-name-field">
+                <label for="ss-recipe-name" class="sr-only">State Preset Name</label>
+                <input type="text" id="ss-recipe-name" class="text-input" placeholder="Preset name (e.g. 2v2 Aerial + Save Mix)" value="Custom State Recipe">
+              </div>
+              <div class="studio-action-btns">
+                <button type="button" class="btn btn-secondary btn-sm" id="ss-btn-save" title="Save current recipe to State Pool">Save to Pool</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="ss-btn-codegen" title="Generate runnable Python code">Copy Python Code</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="ss-btn-export-json" title="Download state recipe as JSON">Export JSON</button>
+                <button type="button" class="btn btn-primary btn-sm" id="ss-btn-use-launch" title="Export recipe and attach to Launch Tab">Use in Launch Tab</button>
+              </div>
+            </div>
+
+            <!-- + Add State Component Palette -->
+            <div class="studio-palette-box">
+              <div class="studio-palette-head">
+                <span class="tune-section-label">+ Add State Setter Component</span>
+                <span class="mono-stat">Click to add to weighted mixture</span>
+              </div>
+              <div class="studio-chip-palette" id="ss-palette">
+                <span class="studio-muted-note">Loading state setters...</span>
+              </div>
+            </div>
+
+            <!-- Normalized Mixture Visual Bar -->
+            <div class="studio-mix-summary">
+              <div class="studio-section-bar">
+                <span class="tune-section-label">Weighted Reset Mixture (<span id="ss-active-count">0</span>)</span>
+                <div class="studio-section-bar-right">
+                  <span class="mono-stat" id="ss-mix-legend">100% normalized</span>
+                  <button type="button" class="chip-btn" id="ss-btn-clear">Clear All</button>
+                </div>
+              </div>
+              <div class="starts-bar studio-mix-bar" id="ss-mix-bar"></div>
+            </div>
+
+            <!-- Weighted State Component Stack -->
+            <div class="studio-scroll-list studio-components-stack" id="ss-components-list">
+              <div class="studio-empty-state">Add a state setter component above or load a preset from the State Pool.</div>
+            </div>
+          </section>
+
+          <!-- RIGHT COLUMN: INTERACTIVE 3D / ISOMETRIC STATE TESTER -->
+          <aside class="card studio-col studio-tester-col">
+            <div class="studio-col-head">
+              <div>
+                <h3 class="card-title">3D State Tester</h3>
+                <p class="card-subtitle">Drag to orbit · Scroll to zoom · Click field to place spawns</p>
+              </div>
+              <div class="studio-col-head-actions">
+                <select id="ss-test-team-size" class="select-control select-sm" aria-label="Sample team size">
+                  <option value="1">1v1</option>
+                  <option value="2" selected>2v2</option>
+                  <option value="3">3v3</option>
+                </select>
+                <button type="button" class="btn btn-primary btn-sm" id="ss-btn-sample">Sample New</button>
+              </div>
+            </div>
+
+            <!-- Tester Controls Strip -->
+            <div class="studio-state-toolbar">
+              <label class="inline-check studio-cloud-check">
+                <input type="checkbox" id="ss-cloud-toggle">
+                <span>Sample 10x Cloud</span>
+              </label>
+
+              <div class="segmented" id="ss-view-pills">
+                <button type="button" class="seg-btn active" data-view="3d">3D Orbit</button>
+                <button type="button" class="seg-btn" data-view="2d">Top-Down</button>
+              </div>
+
+              <div class="segmented" id="ss-place-pills" title="Click on the field preview to move active CustomScenario spawn center">
+                <button type="button" class="seg-btn active" data-place="none">Orbit</button>
+                <button type="button" class="seg-btn" data-place="ball">Place Ball</button>
+                <button type="button" class="seg-btn" data-place="car">Place Car</button>
+              </div>
+            </div>
+
+            <!-- Interactive 3D Arena Preview Canvas -->
+            <div class="studio-arena-stage" id="ss-arena-stage">
+              <canvas id="ss-arena-canvas"></canvas>
+              <div class="studio-arena-hud-top">
+                <span class="badge badge-cyan" id="ss-sample-source">Sample Ready</span>
+                <span class="mono-stat studio-arena-coords" id="ss-hover-coords">Drag to rotate · Dbl-click reset</span>
+              </div>
+              <div class="studio-arena-hud-bottom" id="ss-sample-hud">
+                <span class="mono-stat" id="ss-ball-readout">Ball: (0, 0, 93) · 0 uu/s</span>
+                <span class="mono-stat" id="ss-cars-readout">Cars: 0</span>
+              </div>
+            </div>
+
+            <!-- Sanity Check Badges -->
+            <div class="studio-sanity-grid" id="ss-sanity-bar">
+              <div class="studio-sanity-item">
+                <span class="est-stat-label">Arena Bounds</span>
+                <span class="badge badge-slate" id="ss-badge-bounds">--</span>
+              </div>
+              <div class="studio-sanity-item">
+                <span class="est-stat-label">Wall-Clip</span>
+                <span class="badge badge-slate" id="ss-badge-wall">--</span>
+              </div>
+              <div class="studio-sanity-item">
+                <span class="est-stat-label">Overlap</span>
+                <span class="badge badge-slate" id="ss-badge-overlap">--</span>
+              </div>
+            </div>
+
+            <!-- State Sampler Warnings -->
+            <div class="studio-warnings-panel hidden" id="ss-warnings-box">
+              <div class="studio-warnings-head">State Sanity Warnings</div>
+              <ul class="studio-warnings-list" id="ss-warnings-list"></ul>
+            </div>
+          </aside>
+        </div>
+      </section>
     </main>
+  </div>
+
+  <!-- Studio Python Code Modal -->
+  <div class="studio-modal-backdrop hidden" id="studio-code-modal" role="dialog" aria-modal="true" aria-labelledby="studio-code-modal-title">
+    <div class="studio-modal-card">
+      <div class="studio-modal-head">
+        <div>
+          <h3 class="card-title" id="studio-code-modal-title">Generated Python Code</h3>
+          <p class="card-subtitle" id="studio-code-modal-subtitle">Clean, runnable EclipseRL snippet</p>
+        </div>
+        <div class="studio-modal-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="studio-code-copy">Copy Code</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="studio-code-close">Close</button>
+        </div>
+      </div>
+      <pre class="studio-code-pre"><code id="studio-code-content"># Generating...</code></pre>
+    </div>
   </div>
 
   <!-- Toast Notifications -->
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
-  <!-- Scripts: Zero CDN, strict load order (charts -> viewer3d -> app) -->
+  <!-- Scripts: Zero CDN, strict load order (charts -> viewer3d -> app -> studio) -->
   <script src="charts.js"></script>
   <script src="viewer3d.js"></script>
   <script src="app.js"></script>
+  <script src="studio.js"></script>
 </body>
 </html>

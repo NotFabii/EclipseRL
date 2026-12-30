@@ -202,6 +202,9 @@
       if (tabName === "arena" && state.viewer && typeof state.viewer.resize === "function") {
         state.viewer.resize();
       }
+      if (tabName === "studio" && global.EclipseStudio && typeof global.EclipseStudio.onTabVisible === "function") {
+        global.EclipseStudio.onTabVisible();
+      }
     });
 
     if (tabName === "league" && state.selectedRunId) {
@@ -224,13 +227,13 @@
     const btnArena = $("btn-dash-open-arena");
     if (btnArena) btnArena.addEventListener("click", () => switchTab("arena"));
 
-    // Keyboard shortcuts 1-5 when not typing
+    // Keyboard shortcuts 1-6 when not typing
     document.addEventListener("keydown", (e) => {
       const tag = (e.target && e.target.tagName) || "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) {
         return;
       }
-      const map = { "1": "dashboard", "2": "launch", "3": "arena", "4": "league", "5": "benchmarks" };
+      const map = { "1": "dashboard", "2": "launch", "3": "arena", "4": "league", "5": "benchmarks", "6": "studio" };
       if (map[e.key]) {
         switchTab(map[e.key]);
       }
@@ -856,6 +859,8 @@
     const bcKlRaw = $("cfg-bc-kl-coef") ? parseFloat($("cfg-bc-kl-coef").value) : 0;
     const bcKlCoef = bcAnchor && Number.isFinite(bcKlRaw) && bcKlRaw > 0 ? bcKlRaw : null;
     const starterPreset = $("cfg-starter-preset") ? $("cfg-starter-preset").value : "balanced";
+    const rewardRecipe = ($("cfg-reward-recipe") ? $("cfg-reward-recipe").value : "").trim();
+    const stateRecipe = ($("cfg-state-recipe") ? $("cfg-state-recipe").value : "").trim();
 
     return {
       script: state.config.script || "train",
@@ -866,6 +871,8 @@
       mode_obs: modeObs,
       bc_anchor: bcAnchor,
       bc_kl_coef: bcKlCoef,
+      reward_recipe: rewardRecipe,
+      state_recipe: stateRecipe,
       team_size: teamSize,
       n_blue: nBlue,
       n_cars: nCars,
@@ -1011,6 +1018,8 @@
       cfg.mode_obs ? "--mode-obs" : "",
       cfg.bc_anchor ? "--bc-anchor " + cfg.bc_anchor : "",
       cfg.bc_anchor && cfg.bc_kl_coef > 0 ? "--bc-kl-coef " + cfg.bc_kl_coef : "",
+      cfg.reward_recipe ? "--reward-recipe " + cfg.reward_recipe : "",
+      cfg.state_recipe ? "--state-recipe " + cfg.state_recipe : "",
       "--modes " + cfg.team_size,
       "--sims " + cfg.sims,
       "--batch " + cfg.batch_size,
@@ -1070,6 +1079,15 @@
     if (bcBadge) {
       bcBadge.textContent = bcPath ? "Active" : "Disabled";
       bcBadge.className = "badge " + (bcPath ? "badge-emerald" : "badge-slate");
+    }
+
+    const rewRec = ($("cfg-reward-recipe") ? $("cfg-reward-recipe").value : "").trim();
+    const stRec = ($("cfg-state-recipe") ? $("cfg-state-recipe").value : "").trim();
+    const recBadge = $("studio-recipes-badge");
+    if (recBadge) {
+      const count = (rewRec ? 1 : 0) + (stRec ? 1 : 0);
+      recBadge.textContent = count === 2 ? "Reward + State" : rewRec ? "Custom Reward" : stRec ? "Custom State" : "Default";
+      recBadge.className = "badge " + (count > 0 ? "badge-cyan" : "badge-slate");
     }
   }
 
@@ -1143,6 +1161,7 @@
     [
       "cfg-meshes", "cfg-arena", "cfg-match-length", "cfg-mode-obs",
       "cfg-starter-preset", "cfg-bc-anchor", "cfg-bc-kl-coef",
+      "cfg-reward-recipe", "cfg-state-recipe",
       "cfg-n-blue", "cfg-n-cars", "cfg-sims", "cfg-batch",
       "cfg-minibatch", "cfg-iterations", "cfg-hidden", "cfg-shared-layers",
       "cfg-activation", "cfg-norm", "cfg-fp8", "cfg-play-ahead",
@@ -1207,6 +1226,26 @@
     const startBtn = $("btn-start-training");
     if (startBtn) {
       startBtn.addEventListener("click", startTrainingRun);
+    }
+
+    // Quick "Open in Studio" buttons from Launch tab
+    const openRewStudio = $("btn-open-reward-studio");
+    if (openRewStudio) {
+      openRewStudio.addEventListener("click", () => {
+        switchTab("studio");
+        if (global.EclipseStudio && typeof global.EclipseStudio.switchSubTab === "function") {
+          global.EclipseStudio.switchSubTab("reward");
+        }
+      });
+    }
+    const openStateStudio = $("btn-open-state-studio");
+    if (openStateStudio) {
+      openStateStudio.addEventListener("click", () => {
+        switchTab("studio");
+        if (global.EclipseStudio && typeof global.EclipseStudio.switchSubTab === "function") {
+          global.EclipseStudio.switchSubTab("state");
+        }
+      });
     }
 
     updateMutatorBadge();
@@ -2022,6 +2061,22 @@
     // Poll GPU health every 3 seconds
     state.healthTimer = setInterval(pollHealth, 3000);
   }
+
+  global.EclipseApp = {
+    switchTab,
+    showToast,
+    apiFetch,
+    setLaunchRecipe(kind, recipePath) {
+      const targetId = kind === "state" ? "cfg-state-recipe" : "cfg-reward-recipe";
+      const el = $(targetId);
+      if (el) {
+        el.value = recipePath || "";
+        updateV31LaunchIndicators();
+        scheduleEstimate();
+      }
+      switchTab("launch");
+    },
+  };
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", bootstrap);
