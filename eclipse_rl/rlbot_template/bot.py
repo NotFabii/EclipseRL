@@ -17,9 +17,14 @@ class EclipseBot(Bot):
         if packet.match_info.match_phase not in (MatchPhase.Kickoff, MatchPhase.Active) or not packet.balls:
             self.agent.start()
             return ControllerState()
-        throttle, steer, pitch, yaw, roll, jump, boost, handbrake = self.agent.act(packet, self.index).tolist()
-        return ControllerState(throttle=throttle, steer=steer, pitch=pitch, yaw=yaw, roll=roll, jump=jump > 0.5,
-                               boost=boost > 0.5, handbrake=handbrake > 0.5)
+        ctl = self.agent.act(packet, self.index).tolist()
+        throttle, steer, pitch, yaw, roll, jump, boost, handbrake = ctl[:8]
+        use_item = bool(ctl[8] > 0.5) if len(ctl) > 8 else False
+        return ControllerState(
+            throttle=throttle, steer=steer, pitch=pitch, yaw=yaw, roll=roll,
+            jump=jump > 0.5, boost=boost > 0.5, handbrake=handbrake > 0.5,
+            use_item=use_item,
+        )
 
 
 if __name__ == "__main__":
