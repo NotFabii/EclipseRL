@@ -546,6 +546,10 @@ def export_rlbot(
             elif base_kind == "multi_discrete" and action_spec["base"].get("is_default_rl", False):
                 export_mask = True
 
+    from eclipse_rl.provenance import checkpoint_provenance, PROVENANCE_NOTICE, PROVENANCE_REPOSITORY
+    prov = checkpoint_provenance(stage="rlbot_export")
+    arrays["__provenance__"] = np.array(json.dumps(prov, sort_keys=True))
+
     os.makedirs(folder, exist_ok=True)
     for f in ("agent.py", "bot.py", "loadout.toml", "requirements.txt"):
         shutil.copyfile(os.path.join(TEMPLATE, f), os.path.join(folder, f))
@@ -555,6 +559,7 @@ def export_rlbot(
     agent_id = f"eclipserl/{slug}"
     info = {
         "agent_id": agent_id,
+        "provenance": prov,
         "arch": arch,
         "blocks": blocks,
         "gru": gru_info,
@@ -580,7 +585,8 @@ def export_rlbot(
 
     quote = lambda s: json.dumps(s, ensure_ascii=False)             # noqa: E731  (valid as a TOML string, too)
     with open(os.path.join(folder, "bot.toml"), "w", encoding="utf-8") as f:
-        f.write(f'''[settings]
+        f.write(f'''# {PROVENANCE_NOTICE}
+[settings]
 agent_id = {quote(agent_id)}
 name = {quote(name)}
 loadout_file = "loadout.toml"
@@ -590,7 +596,7 @@ run_command_linux = {quote((python if python != "python" else "python3") + " bot
 [details]
 description = "Trained with EclipseRL"
 fun_fact = ""
-source_link = ""
+source_link = {quote(PROVENANCE_REPOSITORY)}
 developer = ""
 language = "python"
 tags = ["1v1", "teamplay"]

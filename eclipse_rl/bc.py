@@ -1088,6 +1088,7 @@ class BehavioralCloning:
                     weight_decay=cfg_dict.get("weight_decay", 0.0),
                 )
 
+        from eclipse_rl.provenance import checkpoint_provenance
         last = self.history[-1] if self.history else {}
         payload = {
             "net": net_sd,
@@ -1097,6 +1098,7 @@ class BehavioralCloning:
             "iteration": 0,
             "ret_std": (torch.zeros((), dtype=torch.float32), torch.ones((), dtype=torch.float32), 1e-4),
             "opponents": None,
+            "provenance": checkpoint_provenance(stage="bc"),
             "bc_meta": {
                 "epochs_trained": int(self.epochs_trained),
                 "action_type": str(self.action_type),

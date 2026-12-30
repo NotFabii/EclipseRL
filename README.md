@@ -446,14 +446,13 @@ tests/         450+ pytest tests (set ECLIPSE_MESHES to run GPU simulator & 120 
 
 ## License & Attribution
 
-**GNU General Public License v3.0 (`GPL-3.0-only`)** with **Section 7(b) Attribution Terms** — see [LICENSE](LICENSE)
-and [NOTICE](NOTICE).
+**PolyForm Noncommercial License 1.0.0 (`PolyForm-Noncommercial-1.0.0`)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Under GPLv3 + Section 7(b), any redistribution or derivative project incorporating EclipseRL code (such as the CUDA
-physics simulator, extra-mode physics, fused CUDA kernels, or 120 Hz recording datasets) must be released under GPLv3,
-retain `NOTICE`, and **prominently credit EclipseRL (`NotFabii`) in its primary README**, explicitly stating which
-components were derived from EclipseRL — see [NOTICE](NOTICE) and [CITATION.cff](CITATION.cff). Releases up to v2.2.1
-remain under their original Apache-2.0 license.
+- **Permitted:** personal, hobby, community, academic, and noncommercial research use (including noncommercial open-source bots and projects).
+- **Not permitted without a separate commercial license:** any commercial use of EclipseRL — including monetizing, selling, or offering paid bots, services, or products trained with or derived from EclipseRL.
+- **Required attribution:** any redistribution or derivative work incorporating EclipseRL code (such as the CUDA physics simulator, extra-mode physics, fused CUDA kernels, or 120 Hz recording datasets) must retain the `Required Notice:` lines in [NOTICE](NOTICE) and prominently credit **EclipseRL (`NotFabii`)** in its primary README, stating which components were derived from EclipseRL — see [NOTICE](NOTICE) and [CITATION.cff](CITATION.cff).
+- **Transparent provenance metadata:** checkpoints saved by `PPO` / `BehavioralCloning` and exported RLBot v5 folders (`agent.json`, `policy.npz`, `bot.toml`) include plain, documented `EclipseRL` provenance metadata (`eclipse_rl/provenance.py`).
+- **License history:** releases up to v2.2.1 remain under Apache-2.0; v3.0.0–v3.0.1 remain under GPL-3.0-only; v3.1.0+ is under PolyForm-Noncommercial-1.0.0.
 
 Parts of `sim/core` reproduce [RocketSim](https://github.com/ZealanL/RocketSim) and
 [RocketGPU](https://github.com/thecosmicskye/RocketGPU) behaviour (MIT) and contain altered ports of

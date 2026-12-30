@@ -1120,10 +1120,12 @@ class PPO:
         opt = self.opt.state_dict()
         if opt.get("type") != "muon":
             opt["param_groups"] = [{**g, "lr": float(g["lr"])} for g in opt["param_groups"]]
+        from eclipse_rl.provenance import checkpoint_provenance
         payload = {"net": self.net.state_dict(), "opt": opt, "cfg": self.cfg.__dict__,
                    "steps": self.total_steps, "iteration": self.iteration,
                    "ret_std": (self.ret_std.mean, self.ret_std.var, self.ret_std.count),
-                   "opponents": self.opponents.state_dict() if self.opponents else None}
+                   "opponents": self.opponents.state_dict() if self.opponents else None,
+                   "provenance": checkpoint_provenance(stage="ppo")}
         if self.ema_net is not None:
             payload["ema_net"] = self.ema_net.state_dict()
         torch.save(payload, tmp)
