@@ -1,0 +1,201 @@
+# Publishes EclipseRL source distributions and prebuilt CUDA wheels to PyPI using
+# OpenID Connect (OIDC) Trusted Publishing — no long-lived API tokens required.
+#
+# One-time PyPI Trusted Publisher setup on https://pypi.org:
+#   1. Open https://pypi.org/manage/account/publishing/ (or the project's
+#      "Publishing" tab once `eclipse-rl` exists on PyPI).
+#   2. Add a GitHub Actions Trusted Publisher with:
+#        - PyPI Project Name: eclipse-rl
+#        - Owner:             NotFabii
+#        - Repository name:   EclipseRL
+#        - Workflow name:     publish.yml
+#        - Environment name:  pypi
+#   3. In GitHub repo Settings -> Environments, create an environment named `pypi`
+#      (optionally restrict deployments to tags `v*` or require manual approval).
+#
+# Release flow:
+#   - Pushing a tag `v*` triggers `.github/workflows/release.yml`, which builds
+#     Linux and Windows CUDA wheels and creates a draft GitHub Release.
+#   - Once you test the draft wheels and publish the GitHub Release, this workflow
+#     runs automatically (`release: types: [published]`), builds the sdist,
+#     collects the release wheels (retagging Linux wheels to manylinux_2_35_x86_64
+#     for PyPI compatibility), and publishes everything via OIDC.
+#   - You can also trigger this workflow manually via `workflow_dispatch` (e.g.
+#     against TestPyPI at https://test.pypi.org/legacy/ and/or with `build_wheels: true`).
+
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      repository_url:
+        description: "Package index URL (blank = PyPI; e.g. https://test.pypi.org/legacy/ for TestPyPI)"
+        type: string
+        required: false
+        default: ""
+      build_wheels:
+        description: "Build fresh Linux (manylinux) and Windows CUDA wheels in this run"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-sdist:
+    name: Build sdist
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build tools
+        run: python -m pip install --upgrade pip build twine
+      - name: Build source distribution
+        run: python -m build --sdist
+      - name: Validate sdist metadata
+        run: twine check dist/*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  collect-release-wheels:
+    name: Collect GitHub Release wheels
+    if: github.event_name == 'release'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install wheel and twine
+        run: python -m pip install --upgrade pip wheel twine
+      - name: Download wheels attached to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.whl" \
+            --dir dist || true
+          ls -la dist
+      - name: Retag Linux wheels for PyPI manylinux compatibility
+        run: |
+          shopt -s nullglob
+          for whl in dist/*-linux_x86_64.whl; do
+            echo "Retagging $whl -> manylinux_2_35_x86_64"
+            wheel tags --remove --platform-tag manylinux_2_35_x86_64 "$whl"
+          done
+          if compgen -G "dist/*.whl" > /dev/null; then
+            twine check dist/*.whl
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-release-wheels
+          path: dist/*.whl
+          if-no-files-found: ignore
+
+  build-linux-wheel:
+    name: Build Linux CUDA wheel
+    if: github.event_name == 'workflow_dispatch' && inputs.build_wheels == true
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CUDA 12.8 compiler
+        run: |
+          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8
+          echo /usr/local/cuda-12.8/bin >> "$GITHUB_PATH"
+      - name: Build native CUDA simulator
+        run: bash build.sh -DESIM_FMAD=ON -DCMAKE_CUDA_ARCHITECTURES="75;86;89;90;100;120"
+      - name: Build and tag manylinux wheel
+        run: |
+          python -m pip install --upgrade pip build wheel twine
+          python -m build --wheel
+          shopt -s nullglob
+          for whl in dist/*-linux_x86_64.whl; do
+            wheel tags --remove --platform-tag manylinux_2_35_x86_64 "$whl"
+          done
+          twine check dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-wheel-linux
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-windows-wheel:
+    name: Build Windows CUDA wheel
+    if: github.event_name == 'workflow_dispatch' && inputs.build_wheels == true
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CUDA 12.8 compiler and Ninja
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe -OutFile cuda.exe
+          $p = Start-Process .\cuda.exe -ArgumentList "-s", "nvcc_12.8", "cudart_12.8" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA installer failed: $($p.ExitCode)" }
+          choco install ninja -y --no-progress
+      - name: Build native CUDA simulator
+        shell: powershell
+        run: .\build.ps1 -Fmad -Arch all
+      - name: Build Windows wheel
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --wheel
+          twine check dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-wheel-windows
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    name: Publish artifacts to PyPI
+    needs:
+      - build-sdist
+      - collect-release-wheels
+      - build-linux-wheel
+      - build-windows-wheel
+    if: >-
+      always() &&
+      needs.build-sdist.result == 'success' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-22.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/eclipse-rl
+    permissions:
+      id-token: write
+    steps:
+      - name: Download all distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: List files to publish
+        run: ls -la dist
+      - name: Publish to PyPI via Trusted Publisher (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          repository-url: ${{ inputs.repository_url || 'https://upload.pypi.org/legacy/' }}
+          skip-existing: true
