@@ -396,6 +396,24 @@
                 </div>
               </div>
 
+              <div class="form-row-2">
+                <div class="field">
+                  <label>Training Script</label>
+                  <div class="segmented" id="cfg-script-pills">
+                    <button type="button" class="seg-btn active" data-script="train">Standard (examples/train.py)</button>
+                    <button type="button" class="seg-btn" data-script="starter_bot">Starter Bot (examples/starter_bot.py)</button>
+                  </div>
+                </div>
+                <div class="field hidden" id="cfg-starter-preset-wrap">
+                  <label for="cfg-starter-preset">Starter Bot Preset</label>
+                  <select id="cfg-starter-preset" class="select-control">
+                    <option value="fast">Fast (256x3 · 1v1-2v2)</option>
+                    <option value="balanced" selected>Balanced (512x3 · 1v1-3v3)</option>
+                    <option value="long">Long (512x3 · 500M Schedule)</option>
+                  </select>
+                </div>
+              </div>
+
               <div class="field">
                 <label>Game Mode</label>
                 <div class="pill-grid mode-pills" id="cfg-mode-pills">
@@ -417,7 +435,31 @@
                   <button type="button" class="pill-btn" data-mode="rumble">
                     <span class="pill-dot" style="background:#34d399"></span>Rumble
                   </button>
+                  <button type="button" class="pill-btn" data-mode="custom">
+                    <span class="pill-dot" style="background:#2dd4bf"></span>Custom
+                  </button>
                 </div>
+              </div>
+
+              <div class="v31-env-grid">
+                <div class="field" id="cfg-arena-field">
+                  <div class="field-label-row">
+                    <label for="cfg-arena">Custom Map Folder (<code>--arena</code>)</label>
+                    <span class="badge badge-slate hidden" id="cfg-arena-req-badge">Custom Map</span>
+                  </div>
+                  <input type="text" id="cfg-arena" class="text-input mono" placeholder="Optional custom .cmf + arena.json folder">
+                </div>
+                <div class="field">
+                  <label for="cfg-match-length">Match Clock (s) (<code>--match-length</code>)</label>
+                  <input type="number" id="cfg-match-length" class="text-input mono" value="0" min="0" max="3600" step="30" placeholder="0 = disabled">
+                </div>
+                <label class="toggle-card toggle-card-compact">
+                  <div>
+                    <span class="toggle-title">Mode-Specific Obs &amp; Rewards</span>
+                    <span class="toggle-desc">Enable <code>--mode-obs</code> for extra modes</span>
+                  </div>
+                  <input type="checkbox" id="cfg-mode-obs" class="switch-input">
+                </label>
               </div>
 
               <div class="field">
@@ -619,6 +661,28 @@
               </div>
             </div>
 
+            <!-- BC Pretraining Anchor (v3.1) -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Behavioral Cloning Anchor</h3>
+                  <p class="card-subtitle">Regularize PPO against a pretrained BC policy via KL penalty (<code>--bc-anchor</code>)</p>
+                </div>
+                <span class="badge badge-slate" id="bc-anchor-badge">Disabled</span>
+              </div>
+
+              <div class="bc-anchor-grid">
+                <div class="field">
+                  <label for="cfg-bc-anchor">BC Anchor Checkpoint Path (<code>--bc-anchor</code>)</label>
+                  <input type="text" id="cfg-bc-anchor" class="text-input mono" placeholder="Leave empty to disable (e.g. runs/bc/bc_policy.pt)">
+                </div>
+                <div class="field">
+                  <label for="cfg-bc-kl-coef">BC KL Weight (<code>--bc-kl-coef</code>)</label>
+                  <input type="number" id="cfg-bc-kl-coef" class="text-input mono" value="0.1" min="0" max="10" step="0.05">
+                </div>
+              </div>
+            </div>
+
             <!-- Start Situation Mix -->
             <div class="card">
               <div class="card-header">
@@ -732,8 +796,31 @@
       <!-- ============================================================ TAB 3: 3D ARENA -->
       <section class="tab-panel" id="tab-arena" role="tabpanel" aria-labelledby="nav-arena">
         <div class="card arena-toolbar-card">
-          <div class="arena-toolbar">
+          <div class="arena-toolbar arena-toolbar-top">
             <div class="arena-toolbar-group">
+              <span class="toolbar-label">Source</span>
+              <div class="segmented arena-source-switch" id="arena-source-pills">
+                <button type="button" class="seg-btn active" data-arena-source="live">
+                  <span class="live-switch-dot"></span>Live Training
+                </button>
+                <button type="button" class="seg-btn" data-arena-source="playback">Checkpoint Playback</button>
+              </div>
+            </div>
+
+            <!-- Live Training Controls -->
+            <div class="arena-toolbar-group" id="arena-live-controls">
+              <span class="toolbar-label">Run</span>
+              <select id="arena-live-run-select" class="select-control select-sm arena-run-select" aria-label="Select run for Live 3D stream">
+                <option value="">No active runs</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-live3d-connect">Watch Live</button>
+              <button type="button" class="btn btn-danger-soft btn-sm hidden" id="btn-live3d-disconnect">Disconnect</button>
+              <span class="badge badge-slate" id="live3d-badge">Offline</span>
+              <span class="live3d-step-pill mono" id="live3d-step-pill">Step --</span>
+            </div>
+
+            <!-- Checkpoint Playback Controls -->
+            <div class="arena-toolbar-group hidden" id="arena-playback-controls">
               <span class="toolbar-label">Mode</span>
               <div class="segmented" id="arena-mode-pills">
                 <button type="button" class="seg-btn active" data-arena-mode="soccar">Soccar</button>
@@ -742,15 +829,13 @@
                 <button type="button" class="seg-btn" data-arena-mode="snowday">Snowday</button>
                 <button type="button" class="seg-btn" data-arena-mode="dropshot">Dropshot</button>
                 <button type="button" class="seg-btn" data-arena-mode="rumble">Rumble</button>
+                <button type="button" class="seg-btn" data-arena-mode="custom">Custom</button>
               </div>
               <select id="arena-team-size" class="select-control select-sm" aria-label="Preview team size">
                 <option value="1">1v1</option>
                 <option value="2" selected>2v2</option>
                 <option value="3">3v3</option>
               </select>
-            </div>
-
-            <div class="arena-toolbar-group">
               <button type="button" class="btn btn-primary btn-sm" id="btn-preview-start">Start Live Preview</button>
               <button type="button" class="btn btn-danger-soft btn-sm hidden" id="btn-preview-stop">Stop Preview</button>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-arena-attach">Attach to Active Run</button>
@@ -785,6 +870,14 @@
 
           <!-- Pro Rocket League HUD Overlay -->
           <div class="arena-hud">
+            <!-- Top Left Live Training Badge -->
+            <div class="hud-live-badge hidden" id="hud-live-badge">
+              <span class="live-pulse-dot"></span>
+              <span class="hud-live-label">LIVE ARENA 0</span>
+              <span class="sep-dot">&middot;</span>
+              <span class="mono-stat" id="hud-live-step">Step --</span>
+            </div>
+
             <!-- Top Center Scoreboard -->
             <div class="hud-scoreboard">
               <div class="hud-team hud-blue">
@@ -792,7 +885,10 @@
                 <span class="hud-score" id="hud-score-blue">0</span>
               </div>
               <div class="hud-center-meta">
-                <span class="hud-clock" id="hud-clock">0:00</span>
+                <div class="hud-clock-row">
+                  <span class="hud-clock" id="hud-clock">0:00</span>
+                  <span class="hud-ot-badge hidden" id="hud-overtime-badge">OT</span>
+                </div>
                 <span class="hud-mode-tag" id="hud-mode-tag">SOCCAR</span>
               </div>
               <div class="hud-team hud-orange">
