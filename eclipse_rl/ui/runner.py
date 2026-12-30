@@ -29,10 +29,12 @@ import torch
 
 from ..rlbot_export import export_rlbot
 from ..sim import PAD_POSITIONS, Mutators, Sim
-from .live_bridge import LiveBridge, normalize_metrics_record, state_to_arena_frame
+from .live_bridge import LiveBridge, normalize_metrics_record, read_live_frame, state_to_arena_frame
 
 VERSION = "3.0.0"
 MODES = ["soccar", "heatseeker", "hoops", "snowday", "dropshot", "rumble"]
+ALL_MODES = [*MODES, "custom"]
+STARTER_PRESETS = ("fast", "balanced", "long")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PAD_COORDS = PAD_POSITIONS.tolist()  # 34 [x, y, z]
@@ -207,9 +209,19 @@ def estimate_config(cfg: dict[str, Any], default_meshes: str = "") -> dict[str, 
     meshes = str(cfg.get("meshes_path") or cfg.get("meshes") or default_meshes or "path/to/meshes")
     out_dir = str(cfg.get("out") or f"runs/{mode}_{team_size}v{team_size}")
 
+    # v3.1 options
+    script_kind, starter_preset = _resolve_script_kind(cfg)
+    arena_dir = str(cfg.get("arena") or cfg.get("custom_arena") or cfg.get("arena_path") or "").strip()
+    match_length = _parse_positive_float(cfg.get("match_length"))
+    mode_obs = bool(cfg.get("mode_obs", False))
+    bc_anchor = str(cfg.get("bc_anchor") or "").strip()
+    bc_kl_coef = _parse_positive_float(cfg.get("bc_kl_coef"))
+
     warnings: list[str] = []
-    if mode not in MODES:
-        warnings.append(f"Unknown mode '{mode}'; expected one of {', '.join(MODES)}.")
+    if mode not in ALL_MODES:
+        warnings.append(f"Unknown mode '{mode}'; expected one of {', '.join(ALL_MODES)}.")
+    if mode == "custom" and not arena_dir:
+        warnings.append("Custom mode selected without a Custom Map Folder (--arena).")
     if shared_layers < 0 or shared_layers > len(hidden):
         warnings.append(f"shared_layers ({shared_layers}) must be between 0 and {len(hidden)}; clamped for estimate.")
         shared_layers_clamped = max(0, min(shared_layers, len(hidden)))
@@ -297,8 +309,9 @@ def estimate_config(cfg: dict[str, Any], default_meshes: str = "") -> dict[str, 
         warnings.append("play_ahead doubles rollout buffer VRAM for dual-stream overlap.")
 
     # Build CLI command
+    entry_script = "examples/starter_bot.py" if script_kind == "starter_bot" else "examples/train.py"
     cmd = [
-        "python", "examples/train.py",
+        "python", entry_script,
         "--meshes", meshes,
         "--sims", str(sims),
         "--modes", str(team_size),
@@ -307,32 +320,46 @@ def estimate_config(cfg: dict[str, Any], default_meshes: str = "") -> dict[str, 
         "--minibatch", str(minibatch_size),
         "--out", out_dir,
     ]
+    if script_kind == "starter_bot":
+        if starter_preset and starter_preset != "balanced":
+            cmd += ["--preset", starter_preset]
     if mode != "soccar":
         cmd += ["--mode", mode]
-    if shared_layers_clamped > 0:
-        cmd += ["--shared-layers", str(shared_layers_clamped)]
-    if activation != "relu":
-        cmd += ["--activation", activation]
-    if norm != "none":
-        cmd += ["--norm", norm]
-    if residual:
-        cmd.append("--residual")
-    if attention_dim > 0:
-        cmd += ["--attention-dim", str(attention_dim), "--attention-heads", str(attention_heads)]
-    if optimizer != "adam":
-        cmd += ["--optimizer", "muon" if optimizer == "muon" else "adam"]
-    if cfg.get("target_entropy") is not None and str(cfg.get("target_entropy")) != "":
-        cmd += ["--target-entropy", str(cfg["target_entropy"])]
-    if mask_actions:
-        cmd.append("--mask-actions")
-    if play_ahead:
-        cmd.append("--play-ahead")
-    if ext_obs:
-        cmd.append("--ext-obs")
-    if fp8:
-        cmd.append("--fp8")
-    if ema > 0:
-        cmd += ["--ema", str(ema)]
+    if arena_dir:
+        cmd += ["--arena", arena_dir]
+    if match_length is not None and match_length > 0.0:
+        cmd += ["--match-length", _format_num(match_length)]
+    if mode_obs:
+        cmd.append("--mode-obs")
+    if bc_anchor:
+        cmd += ["--bc-anchor", bc_anchor]
+        if bc_kl_coef is not None and bc_kl_coef > 0.0:
+            cmd += ["--bc-kl-coef", _format_num(bc_kl_coef)]
+    if script_kind != "starter_bot":
+        if shared_layers_clamped > 0:
+            cmd += ["--shared-layers", str(shared_layers_clamped)]
+        if activation != "relu":
+            cmd += ["--activation", activation]
+        if norm != "none":
+            cmd += ["--norm", norm]
+        if residual:
+            cmd.append("--residual")
+        if attention_dim > 0:
+            cmd += ["--attention-dim", str(attention_dim), "--attention-heads", str(attention_heads)]
+        if optimizer != "adam":
+            cmd += ["--optimizer", "muon" if optimizer == "muon" else "adam"]
+        if cfg.get("target_entropy") is not None and str(cfg.get("target_entropy")) != "":
+            cmd += ["--target-entropy", str(cfg["target_entropy"])]
+        if mask_actions:
+            cmd.append("--mask-actions")
+        if play_ahead:
+            cmd.append("--play-ahead")
+        if ext_obs:
+            cmd.append("--ext-obs")
+        if fp8:
+            cmd.append("--fp8")
+        if ema > 0:
+            cmd += ["--ema", str(ema)]
     starts_str = _format_starts(cfg.get("starts"))
     if starts_str:
         cmd += ["--starts", starts_str]
@@ -404,6 +431,37 @@ _DEMO_MODE_MAP = {
     "none": 2,
     "2": 2,
 }
+
+
+def _format_num(val: float) -> str:
+    """Format a float cleanly for CLI flags (e.g. 300.0 -> '300', 0.1 -> '0.1')."""
+    fv = float(val)
+    if fv.is_integer():
+        return str(int(fv))
+    return f"{fv:g}"
+
+
+def _parse_positive_float(raw: Any) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(v) or math.isinf(v) or v <= 0.0:
+        return None
+    return v
+
+
+def _resolve_script_kind(cfg: dict[str, Any]) -> tuple[str, str]:
+    """Return ``('starter_bot' | 'train', starter_preset)`` from config."""
+    raw_script = str(cfg.get("script") or cfg.get("trainer") or "train").strip().lower()
+    preset = str(cfg.get("starter_preset") or cfg.get("preset") or "balanced").strip().lower()
+    if preset not in STARTER_PRESETS:
+        preset = "balanced"
+    if "starter" in raw_script:
+        return "starter_bot", preset
+    return "train", preset
 
 
 def _format_starts(raw: Any) -> str:
@@ -515,7 +573,7 @@ class _ProceduralArena:
 
     def __init__(self, mode: str, team_size: int = 2, n_blue: int | None = None,
                  mutators: dict[str, Any] | None = None, seed: int = 42):
-        self.mode = mode if mode in MODES else "soccar"
+        self.mode = mode if mode in ALL_MODES else "soccar"
         self.mutators = dict(mutators or {})
         self.team_size = max(1, min(4, int(team_size)))
         self.n_blue = self.team_size if n_blue is None else max(1, int(n_blue))
@@ -976,6 +1034,8 @@ class PreviewManager:
         if not meshes_path or not os.path.isdir(meshes_path):
             return None
 
+        if mode == "custom":
+            return None
         supports_mode = _sim_supports_mode()
         has_custom_mutators = not _is_default_mutators(mutators)
         if mode != "soccar" and not supports_mode:
@@ -1017,8 +1077,8 @@ class PreviewManager:
         n_blue: int | None = None,
     ) -> dict[str, Any]:
         mode_clean = str(mode or "soccar").lower()
-        if mode_clean not in MODES:
-            raise ValueError(f"Unsupported mode {mode!r}; expected one of {MODES}")
+        if mode_clean not in ALL_MODES:
+            raise ValueError(f"Unsupported mode {mode!r}; expected one of {ALL_MODES}")
         team_size = max(1, min(4, int(team_size or 2)))
         meshes = str(meshes_path or self.default_meshes or "")
 
@@ -1337,11 +1397,18 @@ class RunManager:
         return sorted(results.values(), key=lambda r: r.get("started_at", 0.0), reverse=True)
 
     def _build_train_cmd(self, run_dir: Path, config: dict[str, Any], meshes_path: str) -> list[str]:
-        cmd = [sys.executable, "-u", str(self.train_script)]
-        flags = self._supported_train_flags
+        script_kind, starter_preset = _resolve_script_kind(config)
+        if script_kind == "starter_bot":
+            script_path = _REPO_ROOT / "examples" / "starter_bot.py"
+            flags: set[str] = set()
+        else:
+            script_path = self.train_script
+            flags = self._supported_train_flags
 
-        def add(flag: str, val: Any = None, is_bool: bool = False) -> None:
-            if flags and flag not in flags:
+        cmd = [sys.executable, "-u", str(script_path)]
+
+        def add(flag: str, val: Any = None, is_bool: bool = False, *, always_emit: bool = False) -> None:
+            if not always_emit and flags and flag not in flags:
                 return
             if is_bool:
                 if val:
@@ -1357,29 +1424,57 @@ class RunManager:
         add("--tick-skip", config.get("tick_skip"))
         add("--batch", config.get("batch_size", config.get("batch")))
         add("--minibatch", config.get("minibatch_size", config.get("minibatch")))
-        add("--shared-layers", config.get("shared_layers"))
-        add("--activation", config.get("activation"))
-        add("--norm", config.get("norm"))
-        add("--residual", config.get("residual"), is_bool=True)
-        add("--attention-dim", config.get("attention_dim"))
-        add("--attention-heads", config.get("attention_heads"))
-        add("--optimizer", config.get("optimizer"))
-        add("--muon-lr", config.get("muon_lr"))
-        add("--target-entropy", config.get("target_entropy"))
-        add("--mask-actions", config.get("mask_actions"), is_bool=True)
-        add("--play-ahead", config.get("play_ahead"), is_bool=True)
-        add("--ext-obs", config.get("ext_obs"), is_bool=True)
-        add("--latency", config.get("latency"))
-        add("--ema", config.get("ema"))
+
+        if script_kind == "starter_bot":
+            if starter_preset and starter_preset != "balanced":
+                add("--preset", starter_preset, always_emit=True)
+        else:
+            add("--shared-layers", config.get("shared_layers"))
+            add("--activation", config.get("activation"))
+            add("--norm", config.get("norm"))
+            add("--residual", config.get("residual"), is_bool=True)
+            add("--attention-dim", config.get("attention_dim"))
+            add("--attention-heads", config.get("attention_heads"))
+            add("--optimizer", config.get("optimizer"))
+            add("--muon-lr", config.get("muon_lr"))
+            add("--target-entropy", config.get("target_entropy"))
+            add("--mask-actions", config.get("mask_actions"), is_bool=True)
+            add("--play-ahead", config.get("play_ahead"), is_bool=True)
+            add("--ext-obs", config.get("ext_obs"), is_bool=True)
+            add("--latency", config.get("latency"))
+            add("--ema", config.get("ema"))
+            add("--fp8", config.get("fp8"), is_bool=True)
+
         add("--iterations", config.get("iterations"))
         add("--save-every", config.get("save_every"))
         add("--seed", config.get("seed"))
         add("--starts", _format_starts(config.get("starts")))
-        # Optional v3.0 flags wired by integrator
-        if config.get("mode") and str(config.get("mode")) != "soccar":
-            add("--mode", config.get("mode"))
-        add("--fp8", config.get("fp8"), is_bool=True)
-        add("--live-bridge", True, is_bool=True)
+
+        # Non-default mode & v3.1 flags (only emitted when explicitly set / non-default)
+        mode_val = str(config.get("mode") or "soccar").strip().lower()
+        if mode_val and mode_val != "soccar":
+            add("--mode", mode_val, always_emit=True)
+
+        arena_dir = str(config.get("arena") or config.get("custom_arena") or config.get("arena_path") or "").strip()
+        if arena_dir:
+            add("--arena", arena_dir, always_emit=True)
+
+        match_length = _parse_positive_float(config.get("match_length"))
+        if match_length is not None and match_length > 0.0:
+            add("--match-length", _format_num(match_length), always_emit=True)
+
+        if bool(config.get("mode_obs", False)):
+            add("--mode-obs", True, is_bool=True, always_emit=True)
+
+        bc_anchor = str(config.get("bc_anchor") or "").strip()
+        if bc_anchor:
+            add("--bc-anchor", bc_anchor, always_emit=True)
+            bc_kl_coef = _parse_positive_float(config.get("bc_kl_coef"))
+            if bc_kl_coef is not None and bc_kl_coef > 0.0:
+                add("--bc-kl-coef", _format_num(bc_kl_coef), always_emit=True)
+
+        if script_kind != "starter_bot":
+            add("--live-bridge", True, is_bool=True)
         return cmd
 
     def start_run(self, name: str | None = None, config: dict[str, Any] | None = None,
@@ -1675,6 +1770,35 @@ class RunManager:
         if not run_dir.is_dir():
             raise FileNotFoundError(f"Run {run_id!r} not found")
         return self._read_json_safe(run_dir / "arena_latest.json")
+
+    def get_run_live3d_frame(self, run_id: str) -> dict[str, Any] | None:
+        """Return the latest live 3D frame (``live_frame.json`` with ``arena_latest.json`` fallback)."""
+        run_dir = self._run_dir_for(run_id)
+        if not run_dir.is_dir():
+            raise FileNotFoundError(f"Run {run_id!r} not found")
+        frame = read_live_frame(run_dir)
+        if frame is not None:
+            return frame
+        return self._read_json_safe(run_dir / "arena_latest.json")
+
+    def get_run_status(self, run_id: str) -> str | None:
+        """Return the current status string for ``run_id`` (``running``/``stopped``/``completed``/etc.)."""
+        rid = _validate_run_id(run_id)
+        with self._lock:
+            mr = self._managed.get(rid)
+        if mr is not None:
+            rc = mr.proc.poll()
+            with mr.lock:
+                if rc is not None and mr.status == "running":
+                    mr.status = "completed" if rc == 0 else "failed"
+                return mr.status
+        run_dir = self._run_dir_for(rid)
+        if not run_dir.is_dir():
+            return None
+        st = self._read_json_safe(run_dir / "status.json")
+        if st and st.get("status"):
+            return str(st["status"])
+        return None
 
     def subscribe_run(self, run_id: str) -> tuple[queue.Queue[dict[str, Any]] | None, Path]:
         run_dir = self._run_dir_for(run_id)

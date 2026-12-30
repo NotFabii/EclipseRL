@@ -13,7 +13,7 @@
   // ---------------------------------------------------------------------------
   // Constants & Arena Specifications (Rocket League Unreal Units)
   // ---------------------------------------------------------------------------
-  const VALID_MODES = ["soccar", "heatseeker", "hoops", "snowday", "dropshot", "rumble"];
+  const VALID_MODES = ["soccar", "heatseeker", "hoops", "snowday", "dropshot", "rumble", "custom"];
   const VALID_CAMERAS = ["orbital", "ball", "top", "follow"];
 
   // Exact 34 Rocket League boost pad coordinates from eclipse_rl/sim.py (big 6 first)
@@ -212,6 +212,54 @@
     }
     const right = v3Norm(v3Cross(fwd, up), [1, 0, 0]);
     return { fwd, right, up };
+  }
+
+  function rotToFwdUp(rot, fallbackFwd) {
+    if (!rot) return null;
+    // 3x3 nested rotation matrix [[r00,r01,r02], ...]
+    if (Array.isArray(rot) && rot.length === 3 && Array.isArray(rot[0])) {
+      const fwd = [Number(rot[0][0]) || 0, Number(rot[1][0]) || 0, Number(rot[2][0]) || 0];
+      const up = [Number(rot[0][2]) || 0, Number(rot[1][2]) || 0, Number(rot[2][2]) || 0];
+      return { fwd: v3Norm(fwd, fallbackFwd), up: v3Norm(up, [0, 0, 1]) };
+    }
+    if (!Array.isArray(rot)) return null;
+    if (rot.length === 9) {
+      // Row-major 3x3 rotation matrix: col 0 = fwd, col 2 = up
+      const fwd = [Number(rot[0]) || 0, Number(rot[3]) || 0, Number(rot[6]) || 0];
+      const up = [Number(rot[2]) || 0, Number(rot[5]) || 0, Number(rot[8]) || 0];
+      return { fwd: v3Norm(fwd, fallbackFwd), up: v3Norm(up, [0, 0, 1]) };
+    }
+    if (rot.length === 4) {
+      // Quaternion [x, y, z, w]
+      const qx = Number(rot[0]) || 0;
+      const qy = Number(rot[1]) || 0;
+      const qz = Number(rot[2]) || 0;
+      const qw = Number(rot[3]) || 1;
+      const fwd = [
+        1 - 2 * (qy * qy + qz * qz),
+        2 * (qx * qy + qw * qz),
+        2 * (qx * qz - qw * qy)
+      ];
+      const up = [
+        2 * (qx * qz + qw * qy),
+        2 * (qy * qz - qw * qx),
+        1 - 2 * (qx * qx + qy * qy)
+      ];
+      return { fwd: v3Norm(fwd, fallbackFwd), up: v3Norm(up, [0, 0, 1]) };
+    }
+    if (rot.length >= 3) {
+      // Rocket League Euler angles [pitch, yaw, roll] in radians
+      const cp = Math.cos(Number(rot[0]) || 0);
+      const sp = Math.sin(Number(rot[0]) || 0);
+      const cy = Math.cos(Number(rot[1]) || 0);
+      const sy = Math.sin(Number(rot[1]) || 0);
+      const cr = Math.cos(Number(rot[2]) || 0);
+      const sr = Math.sin(Number(rot[2]) || 0);
+      const fwd = [cp * cy, cp * sy, sp];
+      const up = [-cr * cy * sp - sr * sy, -cr * sy * sp + sr * cy, cp * cr];
+      return { fwd: v3Norm(fwd, fallbackFwd), up: v3Norm(up, [0, 0, 1]) };
+    }
+    return null;
   }
 
   function normalizeMode(m) {
@@ -668,6 +716,13 @@
       }
     }
 
+    resetToAttract() {
+      this._hasLiveFrames = false;
+      this._prevFrame = null;
+      this._currFrame = null;
+      this._clearTrails();
+    }
+
     setMode(modeString) {
       const next = normalizeMode(modeString);
       if (next !== this.mode) {
@@ -829,11 +884,13 @@
     // -------------------------------------------------------------------------
     _sanitizeFrame(raw) {
       const ballRaw = raw.ball || {};
-      const bPos = Array.isArray(ballRaw.pos) && ballRaw.pos.length >= 3
-        ? [Number(ballRaw.pos[0]) || 0, Number(ballRaw.pos[1]) || 0, Number(ballRaw.pos[2]) || 0]
+      const bPosSrc = Array.isArray(raw.ball_pos) && raw.ball_pos.length >= 3 ? raw.ball_pos : ballRaw.pos;
+      const bVelSrc = Array.isArray(raw.ball_vel) && raw.ball_vel.length >= 3 ? raw.ball_vel : ballRaw.vel;
+      const bPos = Array.isArray(bPosSrc) && bPosSrc.length >= 3
+        ? [Number(bPosSrc[0]) || 0, Number(bPosSrc[1]) || 0, Number(bPosSrc[2]) || 0]
         : [0, 0, 93];
-      const bVel = Array.isArray(ballRaw.vel) && ballRaw.vel.length >= 3
-        ? [Number(ballRaw.vel[0]) || 0, Number(ballRaw.vel[1]) || 0, Number(ballRaw.vel[2]) || 0]
+      const bVel = Array.isArray(bVelSrc) && bVelSrc.length >= 3
+        ? [Number(bVelSrc[0]) || 0, Number(bVelSrc[1]) || 0, Number(bVelSrc[2]) || 0]
         : [0, 0, 0];
 
       const carsRaw = Array.isArray(raw.cars) ? raw.cars : [];
@@ -848,12 +905,15 @@
           ? [Number(c.vel[0]) || 0, Number(c.vel[1]) || 0, Number(c.vel[2]) || 0]
           : [0, 0, 0];
         const defaultFwd = v3Len(vel) > 50 ? v3Norm(vel) : [0, team === 0 ? 1 : -1, 0];
+        const rotBasis = (!Array.isArray(c.fwd) || !Array.isArray(c.up)) && c.rot
+          ? rotToFwdUp(c.rot, defaultFwd)
+          : null;
         const fwd = Array.isArray(c.fwd) && c.fwd.length >= 3
           ? [Number(c.fwd[0]) || 0, Number(c.fwd[1]) || 0, Number(c.fwd[2]) || 0]
-          : defaultFwd;
+          : (rotBasis ? rotBasis.fwd : defaultFwd);
         const up = Array.isArray(c.up) && c.up.length >= 3
           ? [Number(c.up[0]) || 0, Number(c.up[1]) || 0, Number(c.up[2]) || 0]
-          : [0, 0, 1];
+          : (rotBasis ? rotBasis.up : [0, 0, 1]);
         const id = c.id !== undefined && c.id !== null ? c.id : i;
         cars[i] = {
           id: id,
@@ -871,23 +931,33 @@
         };
       }
 
-      const score = Array.isArray(raw.score) && raw.score.length >= 2
-        ? [Number(raw.score[0]) || 0, Number(raw.score[1]) || 0]
-        : [0, 0];
+      let score;
+      if (Array.isArray(raw.score) && raw.score.length >= 2) {
+        score = [Number(raw.score[0]) || 0, Number(raw.score[1]) || 0];
+      } else if (raw.blue_score !== undefined || raw.orange_score !== undefined) {
+        score = [Number(raw.blue_score) || 0, Number(raw.orange_score) || 0];
+      } else {
+        score = [0, 0];
+      }
+
+      const tilesSrc = Array.isArray(raw.dropshot_tiles) ? raw.dropshot_tiles : (Array.isArray(raw.tiles) ? raw.tiles : null);
 
       return {
         t: Number(raw.t) || 0,
+        step: raw.step !== undefined && raw.step !== null ? Number(raw.step) : null,
+        time_remaining: raw.time_remaining !== undefined && raw.time_remaining !== null ? Number(raw.time_remaining) : null,
+        is_overtime: Boolean(raw.is_overtime),
         mode: raw.mode ? normalizeMode(raw.mode) : this.mode,
         score: score,
         ball: {
           pos: bPos,
           vel: bVel,
-          charge: clamp(Math.round(Number(ballRaw.charge) || 0), 0, 2),
-          target_team: ballRaw.target_team ? 1 : 0
+          charge: clamp(Math.round(Number(ballRaw.charge !== undefined ? ballRaw.charge : raw.ball_charge) || 0), 0, 2),
+          target_team: (ballRaw.target_team !== undefined ? ballRaw.target_team : raw.target_team) ? 1 : 0
         },
         cars: cars,
         pads: Array.isArray(raw.pads) ? raw.pads : null,
-        tiles: Array.isArray(raw.tiles) ? raw.tiles : null
+        tiles: tilesSrc
       };
     }
 
@@ -1379,6 +1449,10 @@
         bgGrad.addColorStop(0, "#121327");
         bgGrad.addColorStop(0.55, "#090d18");
         bgGrad.addColorStop(1, "#05070e");
+      } else if (this.mode === "custom") {
+        bgGrad.addColorStop(0, "#0a222b");
+        bgGrad.addColorStop(0.55, "#08121c");
+        bgGrad.addColorStop(1, "#04070d");
       } else {
         bgGrad.addColorStop(0, "#0f172a");
         bgGrad.addColorStop(0.55, "#090d16");
@@ -1423,11 +1497,46 @@
         // Deep pit backdrop under hex tiles
         this._drawPoly(ctx, floorProj, "#060912", "rgba(129, 140, 248, 0.32)", 1.5);
         this._renderDropshotTiles(ctx, cam, frame, nowMs);
+      } else if (this.mode === "custom") {
+        // Custom workshop blueprint arena floor
+        this._drawPoly(ctx, floorProj, "#091b22", "rgba(45, 212, 191, 0.38)", 1.6);
+        this._renderCustomMarkings(ctx, cam, bounds);
       } else {
         // Soccar / Heatseeker / Rumble dark tactical stadium turf
         this._drawPoly(ctx, floorProj, "#0d1526", "rgba(56, 189, 248, 0.24)", 1.5);
         this._renderSoccarMarkings(ctx, cam, bounds);
       }
+    }
+
+    _renderCustomMarkings(ctx, cam, bounds) {
+      const hx = bounds.halfX;
+      const hy = bounds.halfY;
+
+      // High-contrast workshop blueprint grid
+      const majorGrid = "rgba(45, 212, 191, 0.16)";
+      const minorGrid = "rgba(56, 189, 248, 0.065)";
+      for (let y = -4608; y <= 4608; y += 512) {
+        const xSpan = Math.min(hx, hx + hy - bounds.chamfer - Math.abs(y));
+        if (xSpan > 100) {
+          this._drawLine3D(ctx, cam, [-xSpan, y, 0], [xSpan, y, 0], y % 1024 === 0 ? majorGrid : minorGrid, y % 1024 === 0 ? 1.2 : 0.8);
+        }
+      }
+      for (let x = -3584; x <= 3584; x += 512) {
+        const ySpan = Math.min(hy, hx + hy - bounds.chamfer - Math.abs(x));
+        if (ySpan > 100) {
+          this._drawLine3D(ctx, cam, [x, -ySpan, 0], [x, ySpan, 0], x % 1024 === 0 ? majorGrid : minorGrid, x % 1024 === 0 ? 1.2 : 0.8);
+        }
+      }
+
+      // Glowing teal center axis and concentric workshop rings
+      this._drawLine3D(ctx, cam, [-hx, 0, 1], [hx, 0, 1], "rgba(45, 212, 191, 0.45)", 2.0);
+      this._drawCircle3D(ctx, cam, 0, 0, 1, 1150, 36, "rgba(45, 212, 191, 0.35)", "rgba(45, 212, 191, 0.04)", 1.5);
+      this._drawCircle3D(ctx, cam, 0, 0, 1, 520, 24, "rgba(56, 189, 248, 0.32)", null, 1.2);
+      this._drawCircle3D(ctx, cam, 0, 0, 1, 130, 16, "rgba(45, 212, 191, 0.65)", "rgba(45, 212, 191, 0.2)", 1.2);
+
+      // End-zone goal lines
+      this._drawLine3D(ctx, cam, [-bounds.goalHalfX, -hy, 2], [bounds.goalHalfX, -hy, 2], "#38bdf8", 2.8);
+      this._drawLine3D(ctx, cam, [-bounds.goalHalfX, hy, 2], [bounds.goalHalfX, hy, 2], "#fb923c", 2.8);
     }
 
     _renderSoccarMarkings(ctx, cam, bounds) {

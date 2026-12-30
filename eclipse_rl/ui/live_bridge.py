@@ -2,8 +2,9 @@
 
 Designed for <0.1 ms overhead per training iteration:
 - Appends metrics to ``<run_dir>/metrics.jsonl`` using a persistent buffered file handle.
-- Rate-limits ``<run_dir>/arena_latest.json`` atomic snapshots (default 20 Hz) via ``time.monotonic()``
-  so GPU->CPU transfers are skipped on iterations between frames.
+- Rate-limits ``<run_dir>/arena_latest.json`` and ``<run_dir>/live_frame.json`` atomic snapshots
+  (default 20 Hz) via ``time.monotonic()`` so GPU->CPU transfers and disk writes are skipped
+  on iterations between frames.
 - Polls ``<run_dir>/live_tune.json`` via a single ``os.stat().st_mtime_ns`` check and only parses JSON
   when the file actually changed.
 """
@@ -39,35 +40,84 @@ def _sanitize_number(val: Any) -> Any:
     return val
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any], *, ignore_lock_error: bool = False) -> None:
+def _atomic_write_json(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    ignore_lock_error: bool = False,
+    max_retries: int = 8,
+    retry_delay: float = 0.002,
+) -> bool:
     """Atomically write JSON to ``path`` using a sibling temp file and ``os.replace``.
 
     Retries briefly on Windows ``PermissionError`` when a concurrent reader (e.g. SSE poller)
-    briefly holds the target file open.
+    briefly holds the target file open. Returns ``True`` if written, ``False`` if skipped
+    due to a lock/OS error when ``ignore_lock_error=True``.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        if ignore_lock_error:
+            return False
+        raise
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
     data = json.dumps(_sanitize_number(payload), separators=(",", ":"), ensure_ascii=False)
+    attempts = max(1, int(max_retries))
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(data)
             f.flush()
-        for attempt in range(8):
+        for attempt in range(attempts):
             try:
                 os.replace(tmp, path)
-                return
+                return True
             except PermissionError:
-                if attempt == 7:
+                if attempt == attempts - 1:
                     if ignore_lock_error:
-                        return
+                        return False
                     raise
-                time.sleep(0.002 * (attempt + 1))
+                if retry_delay > 0:
+                    time.sleep(retry_delay * (attempt + 1))
+            except OSError:
+                if ignore_lock_error:
+                    return False
+                raise
+        return False
+    except OSError:
+        if ignore_lock_error:
+            return False
+        raise
     finally:
         if tmp.exists():
             try:
                 tmp.unlink()
             except OSError:
                 pass
+
+
+def read_live_frame(run_dir: str | os.PathLike[str]) -> dict[str, Any] | None:
+    """Safely read ``<run_dir>/live_frame.json``.
+
+    Returns the parsed frame dict, or ``None`` if the file does not exist yet or is
+    temporarily locked / unreadable. Never raises on concurrent access.
+    """
+    path = Path(run_dir) / "live_frame.json"
+    if not path.is_file():
+        return None
+    for attempt in range(3):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            if not raw.strip():
+                return None
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except PermissionError:
+            if attempt < 2:
+                time.sleep(0.001)
+            continue
+        except (OSError, json.JSONDecodeError, ValueError):
+            return None
+    return None
 
 
 def normalize_metrics_record(step: int | None, info: dict[str, Any]) -> dict[str, Any]:
@@ -211,6 +261,10 @@ def state_to_arena_frame(
         "t": round(float(t), 3),
         "mode": str(mode),
         "score": [int(score[0]), int(score[1])],
+        "blue_score": int(score[0]),
+        "orange_score": int(score[1]),
+        "ball_pos": [round(float(x), 2) for x in bpos],
+        "ball_vel": [round(float(x), 2) for x in bvel],
         "ball": {
             "pos": [round(float(x), 2) for x in bpos],
             "vel": [round(float(x), 2) for x in bvel],
@@ -220,25 +274,40 @@ def state_to_arena_frame(
         "cars": cars,
         "pads": pads,
     }
+    if hasattr(state, "time_remaining") and state.time_remaining is not None:
+        try:
+            frame["time_remaining"] = round(float(state.time_remaining[arena_idx].item()), 2)
+        except Exception:
+            pass
+    if hasattr(state, "is_overtime") and state.is_overtime is not None:
+        try:
+            frame["is_overtime"] = bool(state.is_overtime[arena_idx].item() > 0.5)
+        except Exception:
+            pass
     if hasattr(state, "tiles") and state.tiles is not None:
         tiles_raw = state.tiles[arena_idx].detach().cpu().tolist()
-        frame["tiles"] = [int(x) for x in tiles_raw]
+        tiles_int = [int(x) for x in tiles_raw]
+        frame["tiles"] = tiles_int
+        frame["dropshot_tiles"] = tiles_int
     return frame
 
 
 class LiveBridge:
     """Fast, lock-free file bridge used inside training loops."""
 
-    def __init__(self, run_dir: str | os.PathLike[str], arena_hz: float = 20.0):
+    def __init__(self, run_dir: str | os.PathLike[str], arena_hz: float = 20.0, frame_hz: float | None = None):
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.metrics_path = self.run_dir / "metrics.jsonl"
         self.arena_path = self.run_dir / "arena_latest.json"
+        self.live_frame_path = self.run_dir / "live_frame.json"
         self.tune_path = self.run_dir / "live_tune.json"
         self.status_path = self.run_dir / "status.json"
 
         self._arena_interval = 1.0 / max(float(arena_hz), 1e-3)
+        self._frame_interval = 1.0 / max(float(arena_hz if frame_hz is None else frame_hz), 1e-3)
         self._last_arena_t = 0.0
+        self._last_frame_t: float | None = None
         self._start_mono = time.monotonic()
         self._last_tune_sig: tuple[int, int] | None = None
         self._metrics_fp = open(self.metrics_path, "a", encoding="utf-8", buffering=1)
@@ -293,13 +362,48 @@ class LiveBridge:
         """Fast monotonic clock check to avoid unnecessary GPU->CPU copies."""
         return (time.monotonic() - self._last_arena_t) >= self._arena_interval
 
+    def should_publish_frame(self) -> bool:
+        """Fast monotonic clock check before building a live 3D frame snapshot."""
+        if self._last_frame_t is None:
+            return True
+        return (time.monotonic() - self._last_frame_t) >= self._frame_interval
+
+    def publish_frame(self, frame_dict: dict[str, Any], force: bool = False) -> bool:
+        """Non-blocking, rate-limited atomic write of arena-0 3D snapshot to ``live_frame.json``.
+
+        Throttled to ``frame_hz`` (default 20 Hz). Silently skips on Windows file-lock
+        contention so the training loop never stalls or crashes.
+        Returns ``True`` if a frame was written, ``False`` if throttled or skipped.
+        """
+        now = time.monotonic()
+        if not force and self._last_frame_t is not None and (now - self._last_frame_t) < self._frame_interval:
+            return False
+        self._last_frame_t = now
+        if not isinstance(frame_dict, dict):
+            return False
+        payload = dict(frame_dict)
+        if "ts" not in payload or payload["ts"] is None:
+            payload["ts"] = time.time()
+        return _atomic_write_json(
+            self.live_frame_path,
+            payload,
+            ignore_lock_error=True,
+            max_retries=2,
+            retry_delay=0.0005,
+        )
+
+    @staticmethod
+    def read_live_frame(run_dir: str | os.PathLike[str]) -> dict[str, Any] | None:
+        """Safely read the latest ``live_frame.json`` snapshot from ``run_dir``."""
+        return read_live_frame(run_dir)
+
     def emit_arena(self, frame: dict[str, Any], force: bool = False) -> bool:
         """Rate-limited atomic write of an ``ArenaFrame`` snapshot."""
         now = time.monotonic()
         if not force and (now - self._last_arena_t) < self._arena_interval:
             return False
         self._last_arena_t = now
-        _atomic_write_json(self.arena_path, frame, ignore_lock_error=True)
+        _atomic_write_json(self.arena_path, frame, ignore_lock_error=True, max_retries=2, retry_delay=0.0005)
         return True
 
     def emit_arena_from_state(
@@ -310,6 +414,7 @@ class LiveBridge:
         t: float | None = None,
         arena_idx: int = 0,
         force: bool = False,
+        step: int | None = None,
     ) -> bool:
         """Convert a Sim ``State`` to an ``ArenaFrame`` only when the rate limit allows."""
         now = time.monotonic()
@@ -318,7 +423,10 @@ class LiveBridge:
         self._last_arena_t = now
         elapsed = (now - self._start_mono) if t is None else float(t)
         frame = state_to_arena_frame(state, mode=mode, score=score, t=elapsed, arena_idx=arena_idx)
-        _atomic_write_json(self.arena_path, frame, ignore_lock_error=True)
+        if step is not None:
+            frame["step"] = int(step)
+        frame["ts"] = time.time()
+        _atomic_write_json(self.arena_path, frame, ignore_lock_error=True, max_retries=2, retry_delay=0.0005)
         return True
 
     def poll_tune(self) -> dict[str, Any] | None:

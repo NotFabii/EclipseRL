@@ -1041,8 +1041,54 @@ code, pre, .mono, .mono-stat, .num-input, .kpi-value, .est-stat-val, .hud-score,
 /* Mode Selector Pills */
 .pill-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 8px;
+}
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.field-label-row > label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.v31-env-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(130px, 0.7fr) minmax(0, 1.15fr);
+  gap: 12px;
+  align-items: end;
+  margin-bottom: 12px;
+}
+
+.v31-env-grid .field {
+  margin-bottom: 0;
+}
+
+.toggle-card-compact {
+  padding: 7px 11px;
+  min-height: 36px;
+}
+
+.bc-anchor-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 170px;
+  gap: 12px;
+  align-items: end;
+}
+
+.bc-anchor-grid .field {
+  margin-bottom: 0;
+}
+
+.field.highlight-custom .text-input {
+  border-color: rgba(45, 212, 191, 0.55);
+  box-shadow: 0 0 0 2px rgba(45, 212, 191, 0.12);
 }
 
 .pill-btn {
@@ -1517,6 +1563,85 @@ code, pre, .mono, .mono-stat, .num-input, .kpi-value, .est-stat-val, .hud-score,
   padding: 4px 14px;
 }
 
+.hud-clock-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hud-ot-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(251, 113, 133, 0.24);
+  color: var(--rose);
+  border: 1px solid rgba(251, 113, 133, 0.5);
+  letter-spacing: 0.06em;
+}
+
+.hud-live-badge {
+  position: absolute;
+  top: 14px;
+  left: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(9, 13, 22, 0.84);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.hud-live-label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--emerald);
+}
+
+.live-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--emerald);
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
+  animation: pulseDot 1.4s infinite;
+}
+
+.arena-source-switch .seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-switch-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--emerald);
+  opacity: 0.75;
+}
+
+.arena-run-select {
+  min-width: 190px;
+}
+
+.live3d-step-pill {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 4px 9px;
+}
+
 .hud-clock {
   font-size: 15px;
   font-weight: 700;
@@ -1934,7 +2059,7 @@ code, pre, .mono, .mono-stat, .num-input, .kpi-value, .est-stat-val, .hud-score,
   .form-row-4, .starts-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .form-row-2, .form-row-3, .toggle-grid {
+  .form-row-2, .form-row-3, .toggle-grid, .v31-env-grid, .bc-anchor-grid {
     grid-template-columns: 1fr;
   }
   .kpi-grid {

@@ -148,11 +148,12 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
         return data
 
     def _begin_sse(self) -> None:
+        self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self._send_cors_headers()
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-transform")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
@@ -231,6 +232,14 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
                         return
                     if action == "arena_stream":
                         self._handle_run_arena_stream(run_id)
+                        return
+                    if action == "live3d":
+                        self._handle_run_live3d_stream(run_id, query)
+                        return
+                elif len(rest) == 3:
+                    run_id = urllib.parse.unquote(rest[0])
+                    if rest[1] == "live3d" and rest[2] == "frame":
+                        self._handle_run_live3d_frame(run_id)
                         return
 
             if path.startswith("/api/"):
@@ -343,6 +352,76 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
                         last_ping = time.monotonic()
         finally:
             self.app.preview.unsubscribe(q)
+
+    def _handle_run_live3d_frame(self, run_id: str) -> None:
+        frame = self.app.runs.get_run_live3d_frame(run_id)
+        if frame is None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        self._send_json(frame)
+
+    @staticmethod
+    def _live3d_sig(frame: dict[str, Any]) -> tuple[Any, ...]:
+        score = frame.get("score")
+        if isinstance(score, (list, tuple)) and len(score) >= 2:
+            score_sig = (score[0], score[1])
+        else:
+            score_sig = (frame.get("blue_score"), frame.get("orange_score"))
+        return (
+            frame.get("step"),
+            frame.get("ts"),
+            frame.get("t"),
+            frame.get("mode"),
+            score_sig,
+        )
+
+    def _handle_run_live3d_stream(self, run_id: str, query: dict[str, list[str]] | None = None) -> None:
+        # Validate run exists before sending 200 SSE headers
+        initial = self.app.runs.get_run_live3d_frame(run_id)
+        hz = 20.0
+        if query and "hz" in query:
+            try:
+                hz = max(5.0, min(30.0, float(query["hz"][0])))
+            except (TypeError, ValueError, IndexError):
+                hz = 20.0
+        poll_interval = 1.0 / hz
+
+        self._begin_sse()
+        last_sent_sig: tuple[Any, ...] | None = None
+        if initial is not None:
+            last_sent_sig = self._live3d_sig(initial)
+            if not self._write_sse(initial):
+                return
+
+        last_ping = time.monotonic()
+        terminal_statuses = ("stopped", "completed", "failed")
+        while not self.app.shutdown_event.is_set():
+            try:
+                frame = self.app.runs.get_run_live3d_frame(run_id)
+            except FileNotFoundError:
+                break
+            if frame is not None:
+                sig = self._live3d_sig(frame)
+                if sig != last_sent_sig:
+                    last_sent_sig = sig
+                    if not self._write_sse(frame):
+                        break
+                    last_ping = time.monotonic()
+
+            run_status = self.app.runs.get_run_status(run_id)
+            if run_status in terminal_statuses:
+                self._write_sse_comment(f"run {run_status}")
+                break
+
+            if time.monotonic() - last_ping >= 5.0:
+                if not self._write_sse_comment("keepalive"):
+                    break
+                last_ping = time.monotonic()
+            self.app.shutdown_event.wait(poll_interval)
 
     def _handle_run_arena_stream(self, run_id: str) -> None:
         # Validate run exists before sending 200 SSE headers

@@ -55,7 +55,9 @@
     // SSE connections
     runSSE: null,
     arenaSSE: null,
-    arenaStreamMode: "idle", // "idle" | "preview" | "run"
+    arenaSourceMode: "live", // "live" | "playback"
+    arenaStreamMode: "idle", // "idle" | "preview" | "run" | "live3d"
+    arenaLiveRunId: null,
     arenaMode: "soccar",
     arenaCam: "orbital",
     arenaCarIdx: 0,
@@ -65,6 +67,7 @@
 
     // Launch Config State
     config: {
+      script: "train",
       mode: "soccar",
       teamPreset: "1",
       archPreset: "mlp",
@@ -508,6 +511,41 @@
     } else {
       updateSelectedRunBanner(state.runs.find((r) => r.id === target) || null);
     }
+    syncArenaLiveRunSelect();
+  }
+
+  function syncArenaLiveRunSelect() {
+    const liveSel = $("arena-live-run-select");
+    if (!liveSel) return;
+    const prev = liveSel.value || state.arenaLiveRunId;
+    liveSel.innerHTML = "";
+    if (!state.runs.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No active runs";
+      liveSel.appendChild(opt);
+      return;
+    }
+    // Place running runs first
+    const sorted = state.runs.slice().sort((a, b) => {
+      const ar = a.status === "running" ? 0 : 1;
+      const br = b.status === "running" ? 0 : 1;
+      return ar - br;
+    });
+    sorted.forEach((r) => {
+      const opt = document.createElement("option");
+      opt.value = r.id;
+      const statusTag = r.status === "running" ? "● RUNNING" : (r.status || "saved").toUpperCase();
+      opt.textContent = (r.name || r.id) + " [" + statusTag + "]";
+      liveSel.appendChild(opt);
+    });
+    if (prev && sorted.some((r) => r.id === prev)) {
+      liveSel.value = prev;
+    } else if (state.selectedRunId && sorted.some((r) => r.id === state.selectedRunId)) {
+      liveSel.value = state.selectedRunId;
+    } else {
+      liveSel.value = sorted[0].id;
+    }
   }
 
   function updateSelectedRunBanner(run) {
@@ -810,8 +848,24 @@
       demo_mode: $("mut-demo-mode").value || "default",
     };
 
+    const arenaPath = ($("cfg-arena") ? $("cfg-arena").value : "").trim();
+    const matchLengthRaw = $("cfg-match-length") ? parseFloat($("cfg-match-length").value) : 0;
+    const matchLength = Number.isFinite(matchLengthRaw) && matchLengthRaw > 0 ? matchLengthRaw : 0;
+    const modeObs = Boolean($("cfg-mode-obs") && $("cfg-mode-obs").checked);
+    const bcAnchor = ($("cfg-bc-anchor") ? $("cfg-bc-anchor").value : "").trim();
+    const bcKlRaw = $("cfg-bc-kl-coef") ? parseFloat($("cfg-bc-kl-coef").value) : 0;
+    const bcKlCoef = bcAnchor && Number.isFinite(bcKlRaw) && bcKlRaw > 0 ? bcKlRaw : null;
+    const starterPreset = $("cfg-starter-preset") ? $("cfg-starter-preset").value : "balanced";
+
     return {
+      script: state.config.script || "train",
+      starter_preset: starterPreset,
       mode: state.config.mode,
+      arena: arenaPath,
+      match_length: matchLength,
+      mode_obs: modeObs,
+      bc_anchor: bcAnchor,
+      bc_kl_coef: bcKlCoef,
       team_size: teamSize,
       n_blue: nBlue,
       n_cars: nCars,
@@ -946,23 +1000,30 @@
       .filter(([, v]) => v > 0)
       .map(([k, v]) => k + "=" + v.toFixed(2))
       .join(",");
+    const entry = cfg.script === "starter_bot" ? "python examples/starter_bot.py" : "python examples/train.py";
     const cli = [
-      "python examples/train.py",
+      entry,
       "--meshes " + (cfg.meshes_path || "<meshes_dir>"),
-      "--mode " + cfg.mode,
+      cfg.script === "starter_bot" && cfg.starter_preset && cfg.starter_preset !== "balanced" ? "--preset " + cfg.starter_preset : "",
+      cfg.mode !== "soccar" ? "--mode " + cfg.mode : "",
+      cfg.arena ? "--arena " + cfg.arena : "",
+      cfg.match_length > 0 ? "--match-length " + cfg.match_length : "",
+      cfg.mode_obs ? "--mode-obs" : "",
+      cfg.bc_anchor ? "--bc-anchor " + cfg.bc_anchor : "",
+      cfg.bc_anchor && cfg.bc_kl_coef > 0 ? "--bc-kl-coef " + cfg.bc_kl_coef : "",
       "--modes " + cfg.team_size,
       "--sims " + cfg.sims,
       "--batch " + cfg.batch_size,
       "--minibatch " + cfg.minibatch_size,
-      "--activation " + cfg.activation,
-      "--norm " + cfg.norm,
-      "--optimizer " + cfg.optimizer,
-      cfg.residual ? "--residual" : "",
-      cfg.attention_dim > 0 ? "--attention-dim " + cfg.attention_dim : "",
-      cfg.fp8 ? "--fp8" : "",
-      cfg.play_ahead ? "--play-ahead" : "",
-      cfg.mask_actions ? "--mask-actions" : "",
-      cfg.ema > 0 ? "--ema " + cfg.ema : "",
+      cfg.script !== "starter_bot" ? "--activation " + cfg.activation : "",
+      cfg.script !== "starter_bot" ? "--norm " + cfg.norm : "",
+      cfg.script !== "starter_bot" ? "--optimizer " + cfg.optimizer : "",
+      cfg.script !== "starter_bot" && cfg.residual ? "--residual" : "",
+      cfg.script !== "starter_bot" && cfg.attention_dim > 0 ? "--attention-dim " + cfg.attention_dim : "",
+      cfg.script !== "starter_bot" && cfg.fp8 ? "--fp8" : "",
+      cfg.script !== "starter_bot" && cfg.play_ahead ? "--play-ahead" : "",
+      cfg.script !== "starter_bot" && cfg.mask_actions ? "--mask-actions" : "",
+      cfg.script !== "starter_bot" && cfg.ema > 0 ? "--ema " + cfg.ema : "",
       startsList ? "--starts " + startsList : "",
     ]
       .filter(Boolean)
@@ -994,13 +1055,45 @@
     }, 180);
   }
 
+  function updateV31LaunchIndicators() {
+    const isCustom = state.config.mode === "custom";
+    const arenaField = $("cfg-arena-field");
+    const reqBadge = $("cfg-arena-req-badge");
+    if (arenaField) arenaField.classList.toggle("highlight-custom", isCustom);
+    if (reqBadge) {
+      reqBadge.classList.toggle("hidden", !isCustom);
+      reqBadge.className = "badge " + (isCustom ? "badge-cyan" : "badge-slate") + (isCustom ? "" : " hidden");
+    }
+
+    const bcPath = ($("cfg-bc-anchor") ? $("cfg-bc-anchor").value : "").trim();
+    const bcBadge = $("bc-anchor-badge");
+    if (bcBadge) {
+      bcBadge.textContent = bcPath ? "Active" : "Disabled";
+      bcBadge.className = "badge " + (bcPath ? "badge-emerald" : "badge-slate");
+    }
+  }
+
   function initLaunchConfig() {
+    // Training script selector (train.py vs starter_bot.py)
+    document.querySelectorAll("#cfg-script-pills .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#cfg-script-pills .seg-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const script = btn.getAttribute("data-script") || "train";
+        state.config.script = script;
+        const presetWrap = $("cfg-starter-preset-wrap");
+        if (presetWrap) presetWrap.classList.toggle("hidden", script !== "starter_bot");
+        scheduleEstimate();
+      });
+    });
+
     // Mode pills
     document.querySelectorAll("#cfg-mode-pills .pill-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll("#cfg-mode-pills .pill-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.config.mode = btn.getAttribute("data-mode") || "soccar";
+        updateV31LaunchIndicators();
         scheduleEstimate();
       });
     });
@@ -1048,15 +1141,23 @@
 
     // All numeric / select / checkbox config controls trigger debounced estimate
     [
-      "cfg-meshes", "cfg-n-blue", "cfg-n-cars", "cfg-sims", "cfg-batch",
+      "cfg-meshes", "cfg-arena", "cfg-match-length", "cfg-mode-obs",
+      "cfg-starter-preset", "cfg-bc-anchor", "cfg-bc-kl-coef",
+      "cfg-n-blue", "cfg-n-cars", "cfg-sims", "cfg-batch",
       "cfg-minibatch", "cfg-iterations", "cfg-hidden", "cfg-shared-layers",
       "cfg-activation", "cfg-norm", "cfg-fp8", "cfg-play-ahead",
       "cfg-mask-actions", "cfg-ema",
     ].forEach((id) => {
       const el = $(id);
       if (el) {
-        el.addEventListener("input", scheduleEstimate);
-        el.addEventListener("change", scheduleEstimate);
+        el.addEventListener("input", () => {
+          updateV31LaunchIndicators();
+          scheduleEstimate();
+        });
+        el.addEventListener("change", () => {
+          updateV31LaunchIndicators();
+          scheduleEstimate();
+        });
       }
     });
 
@@ -1110,6 +1211,7 @@
 
     updateMutatorBadge();
     updateStartsBar();
+    updateV31LaunchIndicators();
   }
 
   async function startTrainingRun() {
@@ -1163,6 +1265,37 @@
       fallback.classList.remove("hidden");
     }
 
+    // Source Mode Switch: Live Training vs Checkpoint Playback
+    document.querySelectorAll("#arena-source-pills .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const srcMode = btn.getAttribute("data-arena-source") || "live";
+        setArenaSourceMode(srcMode);
+      });
+    });
+
+    const btnLiveConnect = $("btn-live3d-connect");
+    if (btnLiveConnect) {
+      btnLiveConnect.addEventListener("click", () => {
+        const liveSel = $("arena-live-run-select");
+        const targetRun = (liveSel && liveSel.value) || state.selectedRunId;
+        connectLive3d(targetRun);
+      });
+    }
+    const btnLiveDisconnect = $("btn-live3d-disconnect");
+    if (btnLiveDisconnect) {
+      btnLiveDisconnect.addEventListener("click", () => {
+        disconnectLive3d(true);
+      });
+    }
+    const liveRunSel = $("arena-live-run-select");
+    if (liveRunSel) {
+      liveRunSel.addEventListener("change", () => {
+        if (state.arenaStreamMode === "live3d" && liveRunSel.value) {
+          connectLive3d(liveRunSel.value);
+        }
+      });
+    }
+
     // Mode pills
     document.querySelectorAll("#arena-mode-pills .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1207,11 +1340,69 @@
     $("btn-preview-stop").addEventListener("click", stopArenaPreview);
     $("btn-arena-attach").addEventListener("click", attachArenaToRun);
 
+    setArenaSourceMode("live");
+
     window.addEventListener("resize", () => {
       if (state.viewer && typeof state.viewer.resize === "function") {
         state.viewer.resize();
       }
     });
+  }
+
+  function setArenaSourceMode(srcMode) {
+    const mode = srcMode === "playback" ? "playback" : "live";
+    state.arenaSourceMode = mode;
+    document.querySelectorAll("#arena-source-pills .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-arena-source") === mode);
+    });
+    const liveCtrl = $("arena-live-controls");
+    const pbCtrl = $("arena-playback-controls");
+    if (liveCtrl) liveCtrl.classList.toggle("hidden", mode !== "live");
+    if (pbCtrl) pbCtrl.classList.toggle("hidden", mode !== "playback");
+
+    if (mode === "live") {
+      if (state.arenaStreamMode === "preview") {
+        stopArenaPreview();
+      }
+      syncArenaLiveRunSelect();
+    } else {
+      if (state.arenaStreamMode === "live3d") {
+        disconnectLive3d(false);
+      }
+    }
+  }
+
+  function setLive3dBadge(text, badgeClass) {
+    const b = $("live3d-badge");
+    if (!b) return;
+    b.textContent = text;
+    b.className = "badge " + (badgeClass || "badge-slate");
+  }
+
+  function connectLive3d(runId) {
+    if (!runId) {
+      showToast("Select or start a training run to watch Live Training 3D.", "warn");
+      return;
+    }
+    closeArenaStream();
+    state.arenaLiveRunId = runId;
+    const url = "/api/runs/" + encodeURIComponent(runId) + "/live3d";
+    setLive3dBadge("Waiting", "badge-amber");
+    if ($("btn-live3d-disconnect")) $("btn-live3d-disconnect").classList.remove("hidden");
+    if ($("hud-live-badge")) $("hud-live-badge").classList.remove("hidden");
+    openArenaSSE(url, "live3d", "Live: " + runId);
+    showToast("Connected to Live Arena 0 stream for " + runId, "success");
+  }
+
+  function disconnectLive3d(notify) {
+    closeArenaStream();
+    state.arenaLiveRunId = null;
+    if (state.viewer && typeof state.viewer.resetToAttract === "function") {
+      state.viewer.resetToAttract();
+    }
+    if (notify) {
+      showToast("Disconnected from Live Training 3D stream", "info");
+    }
   }
 
   function updateModeHudVisibility(mode) {
@@ -1227,6 +1418,10 @@
     state.arenaFrameTimes = [];
     state.arenaStreamMode = "idle";
     $("btn-preview-stop").classList.add("hidden");
+    if ($("btn-live3d-disconnect")) $("btn-live3d-disconnect").classList.add("hidden");
+    if ($("hud-live-badge")) $("hud-live-badge").classList.add("hidden");
+    if ($("hud-overtime-badge")) $("hud-overtime-badge").classList.add("hidden");
+    setLive3dBadge("Offline", "badge-slate");
     $("arena-live-indicator").classList.add("hidden");
     $("hud-stream-source").textContent = "Idle (Attract)";
     $("hud-stream-hz").textContent = "0 Hz";
@@ -1291,6 +1486,9 @@
       if (!evt.data) return;
       try {
         const frame = JSON.parse(evt.data);
+        if (state.arenaStreamMode === "live3d") {
+          setLive3dBadge("Live", "badge-emerald");
+        }
         ingestArenaFrame(frame);
       } catch (_) {
         // ignore heartbeat comments
@@ -1299,6 +1497,16 @@
 
     es.onerror = () => {
       $("hud-stream-dot").style.background = "#fbbf24";
+      if (state.arenaStreamMode === "live3d") {
+        const run = state.runs.find((r) => r.id === state.arenaLiveRunId);
+        if (run && (run.status === "stopped" || run.status === "completed" || run.status === "failed")) {
+          es.close();
+          state.arenaSSE = null;
+          setLive3dBadge(run.status.toUpperCase(), "badge-slate");
+        } else {
+          setLive3dBadge("Reconnecting", "badge-amber");
+        }
+      }
     };
   }
 
@@ -1323,18 +1531,35 @@
     const hz = Math.round((state.arenaFrameTimes.length / 1.5));
     $("hud-stream-hz").textContent = hz + " Hz";
 
-    // Update HUD scoreboard
-    const score = Array.isArray(frame.score) ? frame.score : [0, 0];
-    $("hud-score-blue").textContent = score[0] !== undefined ? score[0] : 0;
-    $("hud-score-orange").textContent = score[1] !== undefined ? score[1] : 0;
-    $("hud-clock").textContent = fmtClock(frame.t);
+    // Step counter (v3.1 live3d frames)
+    if (frame.step !== undefined && frame.step !== null) {
+      const stepLabel = "Step " + fmtInt(frame.step);
+      if ($("live3d-step-pill")) $("live3d-step-pill").textContent = stepLabel;
+      if ($("hud-live-step")) $("hud-live-step").textContent = stepLabel;
+    }
+
+    // Update HUD scoreboard (supports both [b,o] and blue_score/orange_score)
+    const blueScore = frame.blue_score !== undefined ? frame.blue_score : (Array.isArray(frame.score) ? frame.score[0] : 0);
+    const orangeScore = frame.orange_score !== undefined ? frame.orange_score : (Array.isArray(frame.score) ? frame.score[1] : 0);
+    $("hud-score-blue").textContent = blueScore !== undefined ? blueScore : 0;
+    $("hud-score-orange").textContent = orangeScore !== undefined ? orangeScore : 0;
+
+    // Clock: prefer match time_remaining when present, else simulation time t
+    const clockSec = (frame.time_remaining !== undefined && frame.time_remaining !== null && Number.isFinite(Number(frame.time_remaining)))
+      ? Number(frame.time_remaining)
+      : frame.t;
+    $("hud-clock").textContent = fmtClock(clockSec);
+    if ($("hud-overtime-badge")) {
+      $("hud-overtime-badge").classList.toggle("hidden", !frame.is_overtime);
+    }
+
     const modeStr = (frame.mode || state.arenaMode || "soccar").toLowerCase();
     $("hud-mode-tag").textContent = modeStr.toUpperCase();
     updateModeHudVisibility(modeStr);
 
     // Dropshot tile damage HUD
     if (modeStr === "dropshot") {
-      const tiles = Array.isArray(frame.tiles) ? frame.tiles : [];
+      const tiles = Array.isArray(frame.dropshot_tiles) ? frame.dropshot_tiles : (Array.isArray(frame.tiles) ? frame.tiles : []);
       const half = Math.floor(tiles.length / 2);
       let bDmg = 0, bPit = 0, oDmg = 0, oPit = 0;
       for (let i = 0; i < tiles.length; i++) {
@@ -1351,14 +1576,15 @@
       $("hud-ds-blue-pit").textContent = bPit;
       $("hud-ds-orange-dmg").textContent = oDmg;
       $("hud-ds-orange-pit").textContent = oPit;
-      $("hud-ds-charge").textContent = frame.ball && frame.ball.charge !== undefined ? frame.ball.charge : 0;
+      const charge = frame.ball && frame.ball.charge !== undefined ? frame.ball.charge : (frame.ball_charge || 0);
+      $("hud-ds-charge").textContent = charge;
     }
 
     // Heatseeker HUD
-    if (modeStr === "heatseeker" && frame.ball) {
-      const bv = frame.ball.vel || [0, 0, 0];
+    if (modeStr === "heatseeker") {
+      const bv = Array.isArray(frame.ball_vel) ? frame.ball_vel : (frame.ball && frame.ball.vel ? frame.ball.vel : [0, 0, 0]);
       const spd = Math.round(Math.hypot(bv[0] || 0, bv[1] || 0, bv[2] || 0));
-      const tt = frame.ball.target_team;
+      const tt = frame.ball && frame.ball.target_team !== undefined ? frame.ball.target_team : frame.target_team;
       $("hud-hs-target").textContent = tt === 0 ? "Blue Goal" : tt === 1 ? "Orange Goal" : "Neutral";
       $("hud-hs-speed").textContent = spd + " uu/s";
     }
