@@ -22,6 +22,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .distributed import Distributed
+from .learner_v32 import (
+    AutoTuner,
+    AutoTunerConfig,
+    GNSMonitor,
+    HLGaussCritic,
+    PopArtValueNorm,
+    clip_advantages,
+    compute_explained_variance,
+    compute_model_health,
+    dual_clip_ppo_loss,
+    spo_loss,
+    symexp,
+    symlog,
+)
 from .opponents import OpponentPool, goals_of_first, split_teams
 from .optim import MuonWithAuxAdam
 from .sim import (fused_ppo_loss, fused_rmsnorm_bwd, fused_rmsnorm_fwd, fused_sample_logits,
@@ -66,6 +80,22 @@ class PPOConfig:
     fp8: bool = False                  # replace qualifying hidden Linear layers with FP8Linear (SM >= 89)
     bc_anchor_path: str | None = None  # optional BC/PPO checkpoint path for frozen KL-anchor regularization
     bc_kl_coef: float = 0.0            # weight of KL(pi_current || pi_anchor) added to PPO loss (0 = off)
+    # v3.2 Stats-Driven Auto-Tuner & Step-Efficiency Learner Upgrades (all opt-in except lightweight GNS stats)
+    auto_tuner: bool = False           # KL-targeted adaptive LR + explained-variance & plateau hooks
+    kl_target: float = 0.015           # target approx_kl for AutoTuner
+    lr_min: float = 1e-5               # lower bound for AutoTuner LR
+    lr_max: float = 3e-3               # upper bound for AutoTuner LR
+    track_gns: bool = True             # lightweight minibatch grad-norm SNR / B_crit telemetry
+    critic_type: str = "scalar"        # "scalar" or "hl_gauss" (Farebrother et al., ICML 2024)
+    hl_gauss_bins: int = 51            # categorical bin count when critic_type="hl_gauss"
+    symlog_targets: bool = False       # DreamerV3 symlog compression for value targets
+    use_popart: bool = False           # PopArt adaptive value normalization (Hessel et al., AAAI 2019)
+    critic_lr: float | None = None     # decoupled critic learning rate (None = share policy lr)
+    critic_epochs: int = 0             # extra critic-only epochs per iteration (0 = off)
+    policy_loss: str = "ppo"           # "ppo", "dual_clip" (Ye et al., 2020), or "spo" (Xie et al., 2024)
+    dual_clip_c: float = 3.0           # negative-advantage clip factor for policy_loss="dual_clip"
+    adv_clip: float = 0.0              # optional normalized advantage clamping [-adv_clip, adv_clip] (0 = off)
+    critic_obs_size: int | None = None # privileged/asymmetric critic observation dimension (None = same as obs_size)
 
 
 class _FusedRMSNormFn(torch.autograd.Function):
@@ -304,14 +334,23 @@ def mlp(n_in: int, n_out: int | None, hidden: tuple, activation: str = "relu",
 
 
 class ActorCritic(nn.Module):
-    """Policy and critic. Supports standard MLPs, Residual SwiGLU, Entity Attention, and action masking."""
+    """Policy and critic. Supports standard MLPs, Residual SwiGLU, Entity Attention, action masking,
+    HL-Gauss distributional critics, symlog/PopArt value scaling, and privileged/asymmetric critics."""
 
     def __init__(self, obs_size: int, n_actions: int, hidden: tuple, shared_layers: int = 0,
                  activation: str = "relu", norm: str = "none", residual: bool = False,
-                 attention_dim: int = 0, attention_heads: int = 4, mask_actions: bool = False):
+                 attention_dim: int = 0, attention_heads: int = 4, mask_actions: bool = False,
+                 critic_obs_size: int | None = None, critic_type: str = "scalar",
+                 hl_gauss_bins: int = 51, symlog_targets: bool = False,
+                 use_popart: bool = False):
         super().__init__()
         if not 0 <= shared_layers <= len(hidden):
             raise ValueError(f"shared_layers must be between 0 and {len(hidden)}, the number of hidden layers")
+        critic_type_l = critic_type.lower()
+        if critic_type_l not in ("scalar", "hl_gauss"):
+            raise ValueError(f"Unknown critic_type {critic_type!r}; expected 'scalar' or 'hl_gauss'")
+        if use_popart and critic_type_l != "scalar":
+            raise ValueError("use_popart=True is only supported with critic_type='scalar'")
         self.obs_size = obs_size
         self.n_actions = n_actions
         self.hidden = tuple(hidden)
@@ -322,13 +361,29 @@ class ActorCritic(nn.Module):
         self.attention_dim = int(attention_dim)
         self.attention_heads = int(attention_heads)
         self.mask_actions = bool(mask_actions)
+        self.critic_obs_size = int(critic_obs_size) if critic_obs_size is not None else None
+        self.critic_type = critic_type_l
+        self.hl_gauss_bins = int(hl_gauss_bins)
+        self.symlog_targets = bool(symlog_targets)
+        self.use_popart = bool(use_popart)
 
         self.encoder = EntityAttentionEncoder(obs_size, self.attention_dim, self.attention_heads) if self.attention_dim > 0 else None
         stem_in = self.encoder.out_dim if self.encoder is not None else obs_size
         self.shared = mlp(stem_in, None, hidden[:shared_layers], self.activation, self.norm, self.residual)
         n_in = hidden[shared_layers - 1] if shared_layers else stem_in
         self.policy = mlp(n_in, n_actions, hidden[shared_layers:], self.activation, self.norm, self.residual)
-        self.critic = mlp(n_in, 1, hidden[shared_layers:], self.activation, self.norm, self.residual)
+        critic_out = self.hl_gauss_bins if self.critic_type == "hl_gauss" else 1
+        if self.critic_obs_size is not None:
+            self.critic = mlp(self.critic_obs_size, critic_out, hidden, self.activation, self.norm, self.residual)
+        else:
+            self.critic = mlp(n_in, critic_out, hidden[shared_layers:], self.activation, self.norm, self.residual)
+        if self.critic_type == "hl_gauss":
+            self.hl_gauss = HLGaussCritic(
+                in_features=None, num_bins=self.hl_gauss_bins, symlog_targets=self.symlog_targets,
+            )
+        else:
+            self.hl_gauss = None
+        self.popart = PopArtValueNorm() if self.use_popart else None
         self.register_buffer("inputs", None, persistent=False)
         if self.mask_actions and n_actions == 90:
             g_inv, nf_inv = _lookup_action_masks()
@@ -337,6 +392,13 @@ class ActorCritic(nn.Module):
         else:
             self.register_buffer("_mask_ground_invalid", None, persistent=False)
             self.register_buffer("_mask_noflip_invalid", None, persistent=False)
+
+    def critic_output_linear(self) -> nn.Linear:
+        """Return the final `nn.Linear` projection layer of `self.critic` (for PopArt rescaling)."""
+        for layer in reversed(list(self.critic)):
+            if isinstance(layer, nn.Linear):
+                return layer
+        raise RuntimeError("No nn.Linear output layer found in ActorCritic.critic")
 
     @classmethod
     def from_weights(cls, weights: dict, cfg: dict | None = None) -> ActorCritic:
@@ -354,6 +416,7 @@ class ActorCritic(nn.Module):
             att_dim = 0
         pol_2d = [w.shape for k, w in weights.items() if k.startswith("policy.") and k.endswith(".weight") and w.ndim == 2]
         n_actions = pol_2d[-1][0]
+        crit_2d = [w.shape for k, w in weights.items() if k.startswith("critic.") and k.endswith(".weight") and w.ndim == 2]
 
         sizes = {part: [w.shape for k, w in weights.items() if k.startswith(part) and k.endswith(".weight") and w.ndim == 2]
                  for part in ("shared.", "policy.")}
@@ -383,9 +446,31 @@ class ActorCritic(nn.Module):
             att_heads = 4
             mask_actions = False
 
+        if cfg and "critic_type" in cfg:
+            critic_type = str(cfg["critic_type"])
+        elif "hl_gauss.centers" in weights:
+            critic_type = "hl_gauss"
+        else:
+            critic_type = "scalar"
+        hl_gauss_bins = int(
+            cfg.get("hl_gauss_bins", weights["hl_gauss.centers"].shape[0] if "hl_gauss.centers" in weights else 51)
+            if cfg else (weights["hl_gauss.centers"].shape[0] if "hl_gauss.centers" in weights else 51)
+        )
+        symlog_targets = bool(cfg.get("symlog_targets", False)) if cfg else False
+        use_popart = bool(cfg.get("use_popart", "popart.mean" in weights)) if cfg else ("popart.mean" in weights)
+        critic_obs_size = cfg.get("critic_obs_size", None) if cfg else None
+        if critic_obs_size is None and crit_2d:
+            stem_in = 2 * att_dim if att_dim > 0 else obs_size
+            expected_c_in = hidden[shared_layers - 1] if shared_layers else stem_in
+            if crit_2d[0][1] != expected_c_in or len(crit_2d) != len(pol_2d):
+                critic_obs_size = crit_2d[0][1]
+
         net = cls(obs_size, n_actions, hidden, shared_layers,
                   activation=activation, norm=norm, residual=residual,
-                  attention_dim=att_dim, attention_heads=att_heads, mask_actions=mask_actions)
+                  attention_dim=att_dim, attention_heads=att_heads, mask_actions=mask_actions,
+                  critic_obs_size=critic_obs_size, critic_type=critic_type,
+                  hl_gauss_bins=hl_gauss_bins, symlog_targets=symlog_targets,
+                  use_popart=use_popart)
         net.load_state_dict(weights)
         return net
 
@@ -457,17 +542,55 @@ class ActorCritic(nn.Module):
         invalid = (on_ground[:, None] & self._mask_ground_invalid) | (no_flip_air[:, None] & self._mask_noflip_invalid)
         return logits.masked_fill(invalid, -1e4)
 
-    def logits_and_value(self, obs: torch.Tensor, policy: bool = True, critic: bool = True, cast_float: bool = True):
-        stem = self.encoder(obs) if self.encoder is not None else obs
-        both = len(self.shared) > 0
-        x = self._run(self.shared, stem, self.encoder is None) if both else stem
-        first_head = (self.encoder is None) and (not both)
+    def _decode_critic(self, raw_val: torch.Tensor, return_raw_critic: bool = False) -> torch.Tensor:
+        if return_raw_critic:
+            return raw_val if self.critic_type == "hl_gauss" else raw_val.squeeze(-1)
+        if self.hl_gauss is not None:
+            return self.hl_gauss.decode_value(raw_val)
+        v = raw_val.squeeze(-1)
+        if self.popart is not None:
+            return self.popart.denormalize(v)
+        if self.symlog_targets:
+            return symexp(v)
+        return v
+
+    def logits_and_value(
+        self,
+        obs: torch.Tensor,
+        policy: bool = True,
+        critic: bool = True,
+        cast_float: bool = True,
+        critic_obs: torch.Tensor | None = None,
+        return_raw_critic: bool = False,
+        detach_critic_stem: bool = False,
+    ):
+        need_actor_stem = policy or (critic and self.critic_obs_size is None)
+        x = None
+        first_head = False
+        if need_actor_stem:
+            stem = self.encoder(obs) if self.encoder is not None else obs
+            both = len(self.shared) > 0
+            x = self._run(self.shared, stem, self.encoder is None) if both else stem
+            first_head = (self.encoder is None) and (not both)
         logits = self._run(self.policy, x, first_head) if policy else None
         if logits is not None:
             logits = self._apply_action_mask(logits, obs)
             if cast_float:
                 logits = logits.float()
-        val = self._run(self.critic, x, first_head).float().squeeze(-1) if critic else None
+        if critic:
+            if self.critic_obs_size is not None:
+                c_in = critic_obs if critic_obs is not None else obs
+                if c_in.shape[-1] != self.critic_obs_size:
+                    raise ValueError(
+                        f"Asymmetric critic expected critic_obs dim {self.critic_obs_size}, got {c_in.shape[-1]}"
+                    )
+                raw_val = self._run(self.critic, c_in, False).float()
+            else:
+                c_in = x.detach() if detach_critic_stem else x
+                raw_val = self._run(self.critic, c_in, first_head).float()
+            val = self._decode_critic(raw_val, return_raw_critic=return_raw_critic)
+        else:
+            val = None
         return logits, val
 
     def _sample(self, logits: torch.Tensor, deterministic: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -491,13 +614,13 @@ class ActorCritic(nn.Module):
         logits, _ = self.logits_and_value(obs, critic=False, cast_float=False)
         return self._sample(logits, deterministic)
 
-    def act_and_value(self, obs: torch.Tensor, deterministic: bool = False):
-        logits, val = self.logits_and_value(obs, cast_float=False)
+    def act_and_value(self, obs: torch.Tensor, deterministic: bool = False, critic_obs: torch.Tensor | None = None):
+        logits, val = self.logits_and_value(obs, cast_float=False, critic_obs=critic_obs)
         a, logp = self._sample(logits, deterministic)
         return a, logp, val
 
-    def value(self, obs: torch.Tensor) -> torch.Tensor:
-        return self.logits_and_value(obs, policy=False)[1]
+    def value(self, obs: torch.Tensor, critic_obs: torch.Tensor | None = None) -> torch.Tensor:
+        return self.logits_and_value(obs, policy=False, critic_obs=critic_obs)[1]
 
 
 class RunningStd:
@@ -569,15 +692,29 @@ class PPO:
     def __init__(self, envs: list, cfg: PPOConfig | None = None, device="cuda", dist: Distributed | None = None,
                  opponents: OpponentPool | None = None):
         cfg = cfg or PPOConfig()
+        policy_loss_l = cfg.policy_loss.lower()
+        if policy_loss_l not in ("ppo", "dual_clip", "spo"):
+            raise ValueError(f"Unknown policy_loss {cfg.policy_loss!r}; expected 'ppo', 'dual_clip', or 'spo'")
+        if cfg.critic_type.lower() not in ("scalar", "hl_gauss"):
+            raise ValueError(f"Unknown critic_type {cfg.critic_type!r}; expected 'scalar' or 'hl_gauss'")
+        if cfg.use_popart and cfg.critic_type.lower() != "scalar":
+            raise ValueError("use_popart=True is only supported with critic_type='scalar'")
         self.envs, self.cfg, self.device = envs, cfg, torch.device(device)
         self.dist = dist or Distributed()
         obs_size, n_actions = envs[0].obs_size, envs[0].actions.n
         assert all(e.obs_size == obs_size and e.actions.n == n_actions for e in envs)
+        self._policy_loss_kind = policy_loss_l
+        self._critic_obs_size = int(cfg.critic_obs_size) if cfg.critic_obs_size is not None else None
         self.net = ActorCritic(
             obs_size, n_actions, cfg.hidden, cfg.shared_layers,
             activation=cfg.activation, norm=cfg.norm, residual=cfg.residual,
             attention_dim=cfg.attention_dim, attention_heads=cfg.attention_heads,
             mask_actions=cfg.mask_actions,
+            critic_obs_size=self._critic_obs_size,
+            critic_type=cfg.critic_type,
+            hl_gauss_bins=cfg.hl_gauss_bins,
+            symlog_targets=cfg.symlog_targets,
+            use_popart=cfg.use_popart,
         ).to(self.device)
         self.net.skip_inputs(set.intersection(*(set(getattr(e, "unused_inputs", ())) for e in envs)))
         self.bc_anchor = None
@@ -612,16 +749,42 @@ class PPO:
         self._muon_lr = torch.tensor(cfg.muon_lr, device=self.device)
         self._hyper = torch.zeros(4, device=self.device)
         self._hyper_cpu = torch.zeros(4, pin_memory=True) if cuda else None
+
+        # Decoupled critic optimizer when critic_lr, extra critic_epochs, or auto_tuner is requested.
+        self._has_critic_opt = bool(cfg.critic_lr is not None or cfg.critic_epochs > 0 or cfg.auto_tuner)
+        if self._has_critic_opt:
+            critic_params = list(self.net.critic.parameters())
+            critic_ids = {id(p) for p in critic_params}
+            opt_params = [p for p in self.net.parameters() if id(p) not in critic_ids]
+            init_clr = float(cfg.critic_lr if cfg.critic_lr is not None else cfg.lr)
+            self._critic_lr_start = init_clr
+            self._critic_lr = torch.tensor(init_clr, device=self.device)
+            if cfg.weight_decay != 0.0:
+                self._critic_opt = torch.optim.AdamW(
+                    critic_params, lr=self._critic_lr if cuda else init_clr, eps=1e-5,
+                    weight_decay=cfg.weight_decay, fused=cuda, capturable=cuda,
+                )
+            else:
+                self._critic_opt = torch.optim.Adam(
+                    critic_params, lr=self._critic_lr if cuda else init_clr, eps=1e-5,
+                    fused=cuda, capturable=cuda,
+                )
+        else:
+            opt_params = list(self.net.parameters())
+            self._critic_lr_start = float(cfg.lr)
+            self._critic_lr = None
+            self._critic_opt = None
+
         opt_name = cfg.optimizer.lower()
         if opt_name == "adam":
             if cfg.weight_decay != 0.0:
-                self.opt = torch.optim.AdamW(self.net.parameters(), lr=self._lr if cuda else cfg.lr, eps=1e-5,
+                self.opt = torch.optim.AdamW(opt_params, lr=self._lr if cuda else cfg.lr, eps=1e-5,
                                              weight_decay=cfg.weight_decay, fused=cuda, capturable=cuda)
             else:
-                self.opt = torch.optim.Adam(self.net.parameters(), lr=self._lr if cuda else cfg.lr, eps=1e-5,
+                self.opt = torch.optim.Adam(opt_params, lr=self._lr if cuda else cfg.lr, eps=1e-5,
                                             fused=cuda, capturable=cuda)
         elif opt_name == "muon":
-            muon_p, adam_p = self._split_muon_params()
+            muon_p, adam_p = self._split_muon_params(opt_params)
             self.opt = MuonWithAuxAdam(
                 muon_p, adam_p,
                 muon_lr=self._muon_lr if cuda else cfg.muon_lr,
@@ -635,7 +798,27 @@ class PPO:
             raise ValueError(f"Unknown optimizer {cfg.optimizer!r}; expected 'adam' or 'muon'")
 
         self.amp_enabled = bool(cfg.use_amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported())
-        self._fused = bool(cfg.fused_loss and cuda and has_fused_ppo() and self.bc_anchor is None)
+        self._needs_custom_loss = bool(
+            self.bc_anchor is not None
+            or self._policy_loss_kind != "ppo"
+            or self.net.critic_type != "scalar"
+            or self.net.symlog_targets
+            or self.net.popart is not None
+            or cfg.auto_tuner
+            or self._critic_obs_size is not None
+        )
+        self._fused = bool(cfg.fused_loss and cuda and has_fused_ppo() and not self._needs_custom_loss)
+        self._gns = GNSMonitor(self.flat_grad.numel(), device=self.device) if cfg.track_gns else None
+        self.auto_tuner = (
+            AutoTuner(
+                AutoTunerConfig(kl_target=cfg.kl_target, lr_min=cfg.lr_min, lr_max=cfg.lr_max),
+                initial_lr=cfg.lr,
+                initial_critic_lr=cfg.critic_lr,
+            )
+            if cfg.auto_tuner
+            else None
+        )
+        self._pending_extra_critic_epochs = 0
         self.ret_std = RunningStd(self.device)
         self.obs = [e.reset().clone() for e in envs]    # all agents, overwritten in every step
         # With opponents: per env the agents that learn, the agents played by the old version, and how many matches those
@@ -682,6 +865,8 @@ class PPO:
         self._idx = torch.zeros(max_mb, dtype=torch.long, device=dev)
         self._perm = torch.empty(n, dtype=torch.long, device=dev)
         self._losses = torch.zeros(4, device=dev)
+        self._approx_kl = torch.zeros((), device=dev)
+        self._ev = torch.zeros((), device=dev)
         self._bc_kl_coef = torch.tensor(float(cfg.bc_kl_coef), device=dev) if self.bc_anchor is not None else None
         self._bc_kl_loss = torch.zeros((), device=dev) if self.bc_anchor is not None else None
         self._on_rollout_step = None
@@ -696,6 +881,8 @@ class PPO:
         rec = bool(cfg.cuda_graphs and cuda)
         self._run_act, self._run_step, self._run_gae = (Recorded(f, rec) for f in (self._act, self._act_and_step, self._gae))
         self._run_grad, self._run_opt = Recorded(self._gradient, rec), Recorded(self._optimize, rec)
+        self._run_critic_grad = Recorded(self._critic_gradient, rec)
+        self._run_critic_opt = Recorded(self._critic_optimize, rec)
         self._names = {}        # parts of the reward per (env, recording), see Env.term_names
         self.total_steps = 0
         self.iteration = 0
@@ -704,6 +891,8 @@ class PPO:
         T, dev = self.horizon, self.device
         all_d = {"obs": torch.empty(n, n_in, dtype=obs_dtype, device=dev), "act": torch.empty(n, dtype=torch.long, device=dev),
                  **{k: torch.empty(n, device=dev) for k in ("logp", "rew", "done", "boot", "adv", "ret")}}
+        if self._critic_obs_size is not None:
+            all_d["critic_obs"] = torch.empty(n, self._critic_obs_size, dtype=obs_dtype, device=dev)
         bufs, first = [], 0
         for A in self.n_learning:
             b = {k: v[first:first + T * A].view(T, A, *v.shape[1:]) for k, v in all_d.items()}
@@ -712,7 +901,7 @@ class PPO:
             first += T * A
         return all_d, bufs
 
-    def _split_muon_params(self) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+    def _split_muon_params(self, params: list[nn.Parameter] | None = None) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
         """2D hidden weight matrices go to Muon; final policy/critic heads and 1D params go to AdamW."""
         head_ids = set()
         for seq in (self.net.policy, self.net.critic):
@@ -720,7 +909,8 @@ class PPO:
                 for p in seq[-1].parameters():
                     head_ids.add(id(p))
         muon_p, adam_p = [], []
-        for p in self.net.parameters():
+        src = list(self.net.parameters()) if params is None else params
+        for p in src:
             if id(p) not in head_ids and p.ndim == 2 and min(p.shape) >= 32:
                 muon_p.append(p)
             else:
@@ -731,6 +921,9 @@ class PPO:
     def _sync_actor(self):
         if self._actor_net is not self.net:
             torch._foreach_copy_(list(self._actor_net.parameters()), list(self.net.parameters()))
+            if self.net.popart is not None and self._actor_net.popart is not None:
+                self._actor_net.popart.mean.copy_(self.net.popart.mean)
+                self._actor_net.popart.std.copy_(self.net.popart.std)
 
     def _split_env(self, env):
         matches = self.opponents.n_matches(env.n_sims)
@@ -738,17 +931,33 @@ class PPO:
         return torch.cat((own, torch.arange(matches * env.n_cars, env.n_agents, device=self.device))), old, matches
 
     # ------------------------------------------------------------------ rollout
+    def _get_critic_obs(self, k: int) -> torch.Tensor | None:
+        if self._critic_obs_size is None:
+            return None
+        env, split = self.envs[k], self._split[k]
+        if callable(getattr(env, "critic_obs", None)):
+            c_obs = env.critic_obs()
+        elif callable(getattr(env, "get_critic_obs", None)):
+            c_obs = env.get_critic_obs()
+        elif getattr(env, "last_critic_obs", None) is not None:
+            c_obs = env.last_critic_obs
+        else:
+            c_obs = self.obs[k]
+        return c_obs[split[0]] if split else c_obs
+
     @torch.no_grad()
-    def _values(self, obs: torch.Tensor) -> torch.Tensor:
+    def _values(self, obs: torch.Tensor, critic_obs: torch.Tensor | None = None) -> torch.Tensor:
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.amp_enabled, cache_enabled=False):
-            return self._actor_net.value(obs)
+            return self._actor_net.value(obs, critic_obs=critic_obs)
 
     def _final_values(self, env, val: torch.Tensor, trunc: torch.Tensor) -> torch.Tensor:
         """[A]: value of the state in which an agent's episode was cut off by a time limit, 0 for all others."""
         boot = torch.where(trunc, val, 0.0)
         cut = trunc.view(env.n_sims, env.n_cars)[:, 0].to(torch.int32)
         hit, sims = cut.topk(min(self.TRUNCATION_SLOTS, env.n_sims))
-        exact = self._values(env.final_obs(sims)).view(-1, env.n_cars)
+        f_obs = env.final_obs(sims)
+        f_cobs = env.final_critic_obs(sims) if (self._critic_obs_size is not None and callable(getattr(env, "final_critic_obs", None))) else None
+        exact = self._values(f_obs, critic_obs=f_cobs).view(-1, env.n_cars)
         boot.view(env.n_sims, env.n_cars)[sims] = exact * hit[:, None]
         return boot
 
@@ -760,11 +969,16 @@ class PPO:
         obs = self._actor_net.compact(self.obs[k][split[0]] if split else self.obs[k])
         if obs.dtype != b["obs"].dtype:
             obs = obs.to(b["obs"].dtype)
+        c_obs = self._get_critic_obs(k)
+        if c_obs is not None and c_obs.dtype != b["critic_obs"].dtype:
+            c_obs = c_obs.to(b["critic_obs"].dtype)
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.amp_enabled, cache_enabled=False):
-            out = self._actor_net.act_and_value(obs)
+            out = self._actor_net.act_and_value(obs, critic_obs=c_obs)
         for now, x in zip(self._now[k], out):
             now.copy_(x)
         b["obs"].index_copy_(0, self._t, obs[None])
+        if c_obs is not None:
+            b["critic_obs"].index_copy_(0, self._t, c_obs[None])
         for name, x in zip(("act", "logp", "val"), self._now[k]):
             b[name].index_copy_(0, self._t, x[None])
 
@@ -833,7 +1047,9 @@ class PPO:
                 if k == 0 and self._on_rollout_step is not None:
                     self._on_rollout_step(env)
             names[k] = getattr(env, "term_names", ())
-            bufs[k]["val"][T].copy_(self._values(self.obs[k][self._split[k][0]] if self._split[k] else self.obs[k]))
+            obs_end = self.obs[k][self._split[k][0]] if self._split[k] else self.obs[k]
+            c_obs_end = self._get_critic_obs(k)
+            bufs[k]["val"][T].copy_(self._values(obs_end, critic_obs=c_obs_end))
         return names
 
     @torch.no_grad()
@@ -886,7 +1102,16 @@ class PPO:
             b["adv"][t].copy_(last)
         torch.add(b["adv"], val[:-1], out=b["ret"])
 
-    def _gradient(self, m: int, do_opt: bool = False, slot: int = 0):
+    def _critic_loss_fn(self, raw_val: torch.Tensor, ret: torch.Tensor) -> torch.Tensor:
+        if self.net.hl_gauss is not None:
+            return self.net.hl_gauss.hl_gauss_loss(raw_val, ret)
+        if self.net.popart is not None:
+            return F.mse_loss(raw_val, self.net.popart.normalize(ret))
+        if self.net.symlog_targets:
+            return F.mse_loss(raw_val, symlog(ret))
+        return F.mse_loss(raw_val, ret)
+
+    def _gradient(self, m: int, do_opt: bool = False, slot: int = 0, record_gns: bool = False):
         """Gradient of the loss over the samples _idx[:m] (and optimizer step on single GPU when do_opt=True)."""
         self.flat_grad.zero_()
         idx_all = self._idx[:m]
@@ -907,20 +1132,33 @@ class PPO:
                     self._losses += rl.sum(0) * (1.0 / m)
         else:
             clip, vf_coef, ent_coef, _ = self._hyper.unbind()
+            has_cobs = self._critic_obs_size is not None
             for s in range(0, m, chunk):
                 e = min(s + chunk, m)
                 c = e - s
                 scale = c / m
                 idx = idx_all[s:e]
                 obs, act, logp_old, adv, ret = (d[k].index_select(0, idx) for k in ("obs", "act", "logp", "adv", "ret"))
+                c_obs = d["critic_obs"].index_select(0, idx) if has_cobs else None
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.amp_enabled, cache_enabled=False):
-                    logits, val = self.net.logits_and_value(obs)
+                    logits, raw_val = self.net.logits_and_value(obs, critic_obs=c_obs, return_raw_critic=True)
                 logp_all = F.log_softmax(logits, -1)
                 logp = logp_all.gather(-1, act[:, None]).squeeze(-1)
                 entropy = -(logp_all.exp() * logp_all).sum(-1).mean()
-                ratio = (logp - logp_old).exp()
-                pg = -torch.min(ratio * adv, ratio.clamp(1.0 - clip, 1.0 + clip) * adv).mean()
-                vloss = F.mse_loss(val, ret)
+                if self._policy_loss_kind == "dual_clip":
+                    pg, approx_kl, clipped = dual_clip_ppo_loss(
+                        logp, logp_old, adv, clip, dual_clip_c=self.cfg.dual_clip_c,
+                    )
+                elif self._policy_loss_kind == "spo":
+                    pg, approx_kl, clipped = spo_loss(logp, logp_old, adv, clip)
+                else:
+                    log_ratio = (logp - logp_old).clamp(-20.0, 20.0)
+                    ratio = log_ratio.exp()
+                    pg = -torch.min(ratio * adv, ratio.clamp(1.0 - clip, 1.0 + clip) * adv).mean()
+                    with torch.no_grad():
+                        approx_kl = ((ratio - 1.0) - log_ratio).mean().clamp_min(0.0)
+                        clipped = ((ratio - 1.0).abs() > clip).to(torch.float32).mean()
+                vloss = self._critic_loss_fn(raw_val, ret)
                 total_loss = pg + vf_coef * vloss - ent_coef * entropy
                 bc_kl = None
                 if self.bc_anchor is not None:
@@ -929,33 +1167,82 @@ class PPO:
                     total_loss = total_loss + self._bc_kl_coef * bc_kl
                 (total_loss * scale).backward()
                 with torch.no_grad():
-                    clipped = ((ratio - 1.0).abs() > clip).to(torch.float32).mean()
                     self._losses += torch.stack((pg, vloss, entropy, clipped)) * scale
+                    self._approx_kl += approx_kl.detach() * scale
                     if bc_kl is not None:
                         self._bc_kl_loss += bc_kl.detach() * scale
         if do_opt:
-            self._optimize()
+            self._optimize(record_gns)
+
+    def _critic_gradient(self, m: int, do_opt: bool = False, slot: int = 0):
+        """Critic-only gradient step for extra `critic_epochs` (never steps the policy optimizer)."""
+        self.flat_grad.zero_()
+        idx_all = self._idx[:m]
+        d, _ = self._slots[slot]
+        chunk = self.MICRO_BATCH
+        vf_coef = self._hyper[1]
+        has_cobs = self._critic_obs_size is not None
+        for s in range(0, m, chunk):
+            e = min(s + chunk, m)
+            c = e - s
+            scale = c / m
+            idx = idx_all[s:e]
+            obs = d["obs"].index_select(0, idx)
+            ret = d["ret"].index_select(0, idx)
+            c_obs = d["critic_obs"].index_select(0, idx) if has_cobs else None
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.amp_enabled, cache_enabled=False):
+                _, raw_val = self.net.logits_and_value(
+                    obs, policy=False, critic=True, critic_obs=c_obs,
+                    return_raw_critic=True, detach_critic_stem=True,
+                )
+            vloss = self._critic_loss_fn(raw_val, ret)
+            (vf_coef * vloss * scale).backward()
+        if do_opt:
+            self._critic_optimize()
 
     @torch.no_grad()
-    def _optimize(self):
+    def _critic_optimize(self):
+        self.flat_grad.mul_((self._hyper[3] / (self.flat_grad.norm() + 1e-6)).clamp_max(1.0))
+        if self._critic_opt is not None:
+            self._critic_opt.step()
+
+    @torch.no_grad()
+    def _optimize(self, record_gns: bool = False):
+        if record_gns and self._gns is not None:
+            self._gns.record_flat(self.flat_grad)
         self.flat_grad.mul_((self._hyper[3] / (self.flat_grad.norm() + 1e-6)).clamp_max(1.0))
         self.opt.step()
+        if self._critic_opt is not None:
+            self._critic_opt.step()
+
+    def _set_lrs(self, lr: float, critic_lr: float | None = None):
+        scale = lr / self._lr_start if self._lr_start > 0 else 1.0
+        mlr = self._muon_lr_start * scale
+        if self.device.type == "cuda":
+            self._lr.fill_(lr)
+            self._muon_lr.fill_(mlr)
+            if self._critic_lr is not None and critic_lr is not None:
+                self._critic_lr.fill_(critic_lr)
+        else:
+            for g in self.opt.param_groups:
+                g["lr"] = mlr if g.get("is_muon") else lr
+            if self._critic_opt is not None and critic_lr is not None:
+                for g in self._critic_opt.param_groups:
+                    g["lr"] = critic_lr
 
     def _apply_schedules(self):
         cfg = self.cfg
         if cfg.schedule_steps <= 0:
             return
         prog = min(1.0, self.total_steps / cfg.schedule_steps)
-        if cfg.lr_end is not None:
+        if cfg.lr_end is not None and self.auto_tuner is None:
             lr = cfg.lr_end + 0.5 * (self._lr_start - cfg.lr_end) * (1.0 + math.cos(math.pi * prog))
-            scale = lr / self._lr_start if self._lr_start > 0 else 1.0
-            mlr = self._muon_lr_start * scale
-            if self.device.type == "cuda":
-                self._lr.fill_(lr)
-                self._muon_lr.fill_(mlr)
-            else:
-                for g in self.opt.param_groups:
-                    g["lr"] = mlr if g.get("is_muon") else lr
+            clr = (
+                self._critic_lr_start * (lr / self._lr_start if self._lr_start > 0 else 1.0)
+                if self._critic_opt is not None
+                else None
+            )
+            self._set_lrs(lr, critic_lr=clr)
         if cfg.ent_coef_end is not None and cfg.target_entropy is None:
             cfg.ent_coef = self._ent_start + (cfg.ent_coef_end - self._ent_start) * prog
 
@@ -989,37 +1276,85 @@ class PPO:
         self._keep_lr_in_place()
         for k in range(len(self.envs)):
             self._run_gae(k, cfg.gamma, cfg.gae_lambda, slot)
-        all_d, _ = self._slots[slot]
+        all_d, bufs = self._slots[slot]
+        if self.auto_tuner is not None:
+            val_pred = torch.cat([b["val"][:-1].reshape(-1) for b in bufs])
+            self._ev.copy_(compute_explained_variance(
+                val_pred, all_d["ret"], dist_sum_fn=self.dist.sum_, world_size=self.dist.world_size,
+            ))
+        if self.net.popart is not None:
+            self.net.popart.update(
+                all_d["ret"],
+                self.net.critic_output_linear(),
+                dist_sum_fn=self.dist.sum_,
+                world_size=self.dist.world_size,
+            )
         adv = all_d["adv"]
         adv64 = adv.double()
         s1, s2 = self.dist.sum_(torch.stack((adv64.sum(), adv64.square().sum())))
         n_all = n * self.dist.world_size
         adv_std = ((s2 - s1 * s1 / n_all).clamp_min(0.0) / (n_all - 1)).sqrt()
         adv.copy_((adv64 - s1 / n_all) / (adv_std + 1e-8))
+        if cfg.adv_clip > 0.0:
+            adv.copy_(clip_advantages(adv, cfg.adv_clip))
         self._losses.zero_()
+        self._approx_kl.zero_()
+        if self._gns is not None:
+            self._gns.reset()
         if self.bc_anchor is not None:
             self._bc_kl_coef.fill_(float(cfg.bc_kl_coef))
             self._bc_kl_loss.zero_()
         n_mb = 0
+        self._gns_mb = 0
         fuse_opt = not self.dist.enabled
-        for _ in range(cfg.epochs):
+        for epoch_idx in range(cfg.epochs):
             torch.randperm(n, out=self._perm, device=self.device)
+            rec_gns = bool(self._gns is not None and epoch_idx == 0)
             for idx in self._perm.split(cfg.minibatch_size):
                 m = len(idx)
                 self._idx[:m].copy_(idx)
-                self._run_grad(m, fuse_opt, slot)
+                self._run_grad(m, fuse_opt, slot, rec_gns)
                 if not fuse_opt:
                     self.dist.mean_(self.flat_grad)
-                    self._run_opt()
+                    self._run_opt(rec_gns)
                 n_mb += 1
+                if rec_gns:
+                    self._gns_mb += 1
+        extra_critic_epochs = int(cfg.critic_epochs) + int(self._pending_extra_critic_epochs)
+        if extra_critic_epochs > 0 and self._critic_opt is not None:
+            for _ in range(extra_critic_epochs):
+                torch.randperm(n, out=self._perm, device=self.device)
+                for idx in self._perm.split(cfg.minibatch_size):
+                    m = len(idx)
+                    self._idx[:m].copy_(idx)
+                    self._run_critic_grad(m, fuse_opt, slot)
+                    if not fuse_opt:
+                        self.dist.mean_(self.flat_grad)
+                        self._run_critic_opt()
         return n_mb
 
     def _update_finalize(self, n_mb: int) -> dict:
         vals = self.dist.mean_(self._losses / max(n_mb, 1)).tolist()
         self._adapt_entropy(vals[2])
         out = {"policy_loss": vals[0], "value_loss": vals[1], "entropy": vals[2], "clip_frac": vals[3]}
+        if not self._fused:
+            out["approx_kl"] = float(self.dist.mean_(self._approx_kl / max(n_mb, 1)).item())
+        if self._gns is not None:
+            g_mb = min(self.agent_steps, self.cfg.minibatch_size) * self.dist.world_size
+            gns = self._gns.compute(minibatch_size=g_mb, count=self._gns_mb)
+            out["signal_share_pct"] = gns["signal_share_pct"]
+            out["grad_snr"] = gns["grad_snr"]
+            out["b_crit"] = gns["b_simple"]
+            out["weight_norm"] = compute_model_health(self.net)["weight_norm"]
         if self.bc_anchor is not None:
             out["bc_kl"] = float(self.dist.mean_(self._bc_kl_loss / max(n_mb, 1)).item())
+        if self.auto_tuner is not None:
+            out["explained_variance"] = float(self._ev.item())
+            tuner_res = self.auto_tuner.step(out)
+            self._set_lrs(tuner_res["lr"], critic_lr=tuner_res["critic_lr"])
+            self._pending_extra_critic_epochs = int(tuner_res["extra_critic_epochs"])
+            out["lr"] = float(tuner_res["lr"])
+            out["critic_lr"] = float(tuner_res["critic_lr"])
         return out
 
     def update(self, slot: int = 0) -> dict:
@@ -1034,6 +1369,11 @@ class PPO:
             if g.get("capturable") and g["lr"] is not target:
                 target.fill_(float(g["lr"]))
                 g["lr"] = target
+        if self._critic_opt is not None and self._critic_lr is not None:
+            for g in self._critic_opt.param_groups:
+                if g.get("capturable") and g["lr"] is not self._critic_lr:
+                    self._critic_lr.fill_(float(g["lr"]))
+                    g["lr"] = self._critic_lr
 
     # ------------------------------------------------------------------ loop
     @property
@@ -1128,6 +1468,12 @@ class PPO:
                    "provenance": checkpoint_provenance(stage="ppo")}
         if self.ema_net is not None:
             payload["ema_net"] = self.ema_net.state_dict()
+        if self._critic_opt is not None:
+            c_opt = self._critic_opt.state_dict()
+            c_opt["param_groups"] = [{**g, "lr": float(g["lr"])} for g in c_opt["param_groups"]]
+            payload["critic_opt"] = c_opt
+        if self.auto_tuner is not None:
+            payload["auto_tuner"] = self.auto_tuner.state_dict()
         torch.save(payload, tmp)
         os.replace(tmp, path)      # never leaves a half-written checkpoint behind
 
@@ -1142,9 +1488,19 @@ class PPO:
             for g in ck["opt"]["param_groups"]:         # also reads checkpoints of version 1
                 g["capturable"] = self.device.type == "cuda"
         self.opt.load_state_dict(ck["opt"])
+        if self._critic_opt is not None and ck.get("critic_opt") is not None:
+            c_opt = ck["critic_opt"]
+            for g in c_opt["param_groups"]:
+                g["capturable"] = self.device.type == "cuda"
+            self._critic_opt.load_state_dict(c_opt)
+        if self.auto_tuner is not None and ck.get("auto_tuner") is not None:
+            self.auto_tuner.load_state_dict(ck["auto_tuner"])
+            self._pending_extra_critic_epochs = int(self.auto_tuner.extra_critic_epochs)
         self._keep_lr_in_place()
         self._run_grad.clear()
         self._run_opt.clear()                       # the optimizer has new tensors now
+        self._run_critic_grad.clear()
+        self._run_critic_opt.clear()
         self._ready_slot = None
         self.total_steps, self.iteration = ck["steps"], ck["iteration"]
         mean, var, count = ck["ret_std"]
