@@ -1,33 +1,46 @@
 /* ==========================================================================
-   EclipseRL v3.0 — Pro RL Telemetry Cockpit Stylesheet
-   100% Offline, Zero CDN, Deep Dark High-Contrast Theme
+   EclipseRL v3.2 — Pro RL Telemetry Cockpit Stylesheet
+   100% Offline, Zero CDN, Themeable CSS Variables + Secret RGB Gamer Mode
    ========================================================================== */
 
 :root {
-  --bg-root: #090d16;
-  --bg-elevated: #0d1422;
-  --bg-card: #111827;
+  /* Canonical v3.2 User-Customizable CSS Variables */
+  --bg: #090d16;
+  --surface: #111827;
+  --surface-2: #0d1422;
+  --border: #1e293b;
+  --accent: #38bdf8;
+  --accent-2: #818cf8;
+  --text: #f1f5f9;
+  --text-dim: #94a3b8;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --err: #fb7185;
+
+  /* Internal aliases mapped directly to canonical tokens */
+  --bg-root: var(--bg);
+  --bg-elevated: var(--surface-2);
+  --bg-card: var(--surface);
   --bg-card-hover: #162033;
   --bg-input: #0b1120;
   --bg-terminal: #060a12;
 
-  --border: #1e293b;
   --border-strong: #334155;
   --border-glow: rgba(56, 189, 248, 0.35);
 
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
+  --text-primary: var(--text);
+  --text-secondary: var(--text-dim);
   --text-muted: #64748b;
 
-  --cyan: #38bdf8;
+  --cyan: var(--accent);
   --cyan-dim: rgba(56, 189, 248, 0.14);
-  --indigo: #818cf8;
+  --indigo: var(--accent-2);
   --indigo-dim: rgba(129, 140, 248, 0.15);
-  --emerald: #34d399;
+  --emerald: var(--ok);
   --emerald-dim: rgba(52, 211, 153, 0.14);
-  --amber: #fbbf24;
+  --amber: var(--warn);
   --amber-dim: rgba(251, 191, 36, 0.15);
-  --rose: #fb7185;
+  --rose: var(--err);
   --rose-dim: rgba(251, 113, 133, 0.15);
   --orange: #fb923c;
   --orange-dim: rgba(251, 146, 60, 0.16);
@@ -40,6 +53,59 @@
   --radius-lg: 14px;
   --shadow-card: 0 4px 20px rgba(0, 0, 0, 0.32);
   --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+/* Built-in Theme Presets */
+:root[data-theme="midnight"] {
+  --bg: #03050a;
+  --surface: #0a0f1c;
+  --surface-2: #060913;
+  --border: #1b2340;
+  --border-strong: #2d3a68;
+  --bg-input: #050814;
+  --bg-card-hover: #10172b;
+  --accent: #6366f1;
+  --accent-2: #a855f7;
+  --text: #f8fafc;
+  --text-dim: #94a3b8;
+  --ok: #2dd4bf;
+  --warn: #f59e0b;
+  --err: #f43f5e;
+}
+
+:root[data-theme="high-contrast"] {
+  --bg: #000000;
+  --surface: #09090b;
+  --surface-2: #000000;
+  --border: #52525b;
+  --border-strong: #a1a1aa;
+  --bg-input: #000000;
+  --bg-card-hover: #18181b;
+  --accent: #38bdf8;
+  --accent-2: #fde047;
+  --text: #ffffff;
+  --text-dim: #e4e4e7;
+  --text-muted: #a1a1aa;
+  --ok: #4ade80;
+  --warn: #facc15;
+  --err: #fb7185;
+}
+
+:root[data-theme="cyber-cyan"] {
+  --bg: #03121a;
+  --surface: #071e2b;
+  --surface-2: #041722;
+  --border: #0e3a4d;
+  --border-strong: #155e75;
+  --bg-input: #031520;
+  --bg-card-hover: #0a2a3b;
+  --accent: #06b6d4;
+  --accent-2: #2dd4bf;
+  --text: #ecfeff;
+  --text-dim: #8ecae6;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --err: #fb7185;
 }
 
 *, *::before, *::after {
@@ -2889,5 +2955,814 @@ code, pre, .mono, .mono-stat, .num-input, .kpi-value, .est-stat-val, .hud-score,
   }
   .studio-params-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+/* ==========================================================================
+   v3.2 Safe Mode Banner, Theme Switcher & Custom CSS Modal
+   ========================================================================== */
+
+.nocss-banner {
+  position: sticky;
+  top: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 6px 16px;
+  background: rgba(251, 191, 36, 0.16);
+  border-bottom: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fef08a;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.brand.brand-spark {
+  animation: brandSparkPulse 0.45s ease;
+}
+
+@keyframes brandSparkPulse {
+  0% { transform: scale(1); filter: drop-shadow(0 0 0 transparent); }
+  50% { transform: scale(1.06); filter: drop-shadow(0 0 10px #38bdf8) drop-shadow(0 0 16px #f472b6); }
+  100% { transform: scale(1); filter: drop-shadow(0 0 0 transparent); }
+}
+
+.theme-css-trigger svg {
+  color: var(--accent);
+}
+
+.theme-modal-card {
+  width: min(740px, 100%);
+  gap: 16px;
+}
+
+.theme-modal-section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.theme-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.theme-css-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.theme-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.theme-swatch-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.theme-swatch-card:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.theme-swatch-card.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.swatch-preview {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  flex-shrink: 0;
+}
+
+.custom-css-textarea {
+  width: 100%;
+  min-height: 140px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-terminal);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+
+.custom-css-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+}
+
+.css-vars-cheatsheet {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.css-var-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.css-var-chip:hover {
+  border-color: var(--accent);
+  background: var(--bg-card-hover);
+}
+
+.css-var-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  flex-shrink: 0;
+}
+
+.css-var-label {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+/* ==========================================================================
+   v3.2 Learner Health & Signal Diagnostics (GNS / SNR)
+   ========================================================================== */
+
+.accent-indigo { color: var(--indigo); }
+.accent-orange { color: var(--orange); }
+
+.health-diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.health-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.health-metric-tile {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.health-metric-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.health-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.health-metric-val {
+  font-family: var(--font-mono);
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.health-metric-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.health-mini-bar {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.health-mini-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--ok));
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+
+.tuner-events-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.tuner-events-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+
+.tuner-event-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(129, 140, 248, 0.32);
+  background: var(--indigo-dim);
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+
+.tuner-event-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ==========================================================================
+   v3.2 8-Axis Skill Radar & Checkpoint Diff
+   ========================================================================== */
+
+.skill-radar-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diff-controls-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.diff-field {
+  margin: 0;
+}
+
+.diff-field label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.legend-inline-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.legend-inline-dot.cyan { background: #38bdf8; }
+.legend-inline-dot.orange { background: #fb923c; }
+
+.diff-body-grid {
+  display: grid;
+  grid-template-columns: minmax(300px, 430px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: stretch;
+}
+
+.radar-stage-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+}
+
+.radar-legend-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.radar-legend-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.radar-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 295px;
+}
+
+.radar-canvas-wrap canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.diff-metrics-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.diff-badges-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.diff-badge-tile {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.diff-badge-val {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.diff-delta-pos {
+  color: var(--emerald);
+  font-weight: 700;
+}
+
+.diff-delta-neg {
+  color: var(--rose);
+  font-weight: 700;
+}
+
+@media (max-width: 1200px) {
+  .health-metrics-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .diff-body-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .health-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .diff-controls-bar {
+    grid-template-columns: 1fr;
+  }
+  .theme-swatch-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ==========================================================================
+   SECRET MLG RGB GAMER MODE (0 KB WebP assets loaded until body.rgb-gamer-mode!)
+   ========================================================================== */
+
+@property --rgb-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes rgbBorderSpin {
+  0% { --rgb-angle: 0deg; }
+  100% { --rgb-angle: 360deg; }
+}
+
+@keyframes rgbHueFlow {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+@keyframes gamerFloatSlow {
+  0%, 100% { transform: translateY(0px) rotate(-6deg); }
+  50% { transform: translateY(-7px) rotate(-2deg); }
+}
+
+@keyframes gamerFloatRight {
+  0%, 100% { transform: translateY(0px) rotate(8deg); }
+  50% { transform: translateY(-8px) rotate(13deg); }
+}
+
+@keyframes gamerFlameFlicker {
+  0%, 100% { transform: scale(1) translateY(0); filter: drop-shadow(0 0 12px rgba(255, 110, 0, 0.85)); }
+  50% { transform: scale(1.06) translateY(-4px); filter: drop-shadow(0 0 18px rgba(255, 210, 0, 0.95)); }
+}
+
+@keyframes nyanBob {
+  0%, 100% { transform: translateY(-2px); }
+  50% { transform: translateY(2px); }
+}
+
+@keyframes hitmarkerSpin {
+  0%, 100% { transform: scale(1) rotate(0deg); opacity: 0.92; }
+  50% { transform: scale(1.1) rotate(12deg); opacity: 1; }
+}
+
+@keyframes dogePulse {
+  0%, 100% { transform: scale(1) rotate(-3deg); }
+  50% { transform: scale(1.08) rotate(2deg); }
+}
+
+/* Exit Pill */
+.gamer-exit-pill {
+  background: linear-gradient(90deg, #ec4899, #8b5cf6, #06b6d4);
+  background-size: 200% 200%;
+  animation: rgbHueFlow 3.5s ease infinite;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  box-shadow: 0 0 14px rgba(236, 72, 153, 0.55);
+  font-weight: 700;
+}
+
+.gamer-exit-pill:hover {
+  filter: brightness(1.14);
+}
+
+/* Topbar Nyan Cat Slot */
+.gamer-nyan-slot {
+  flex: 1;
+  min-width: 150px;
+  max-width: 390px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  pointer-events: none;
+  position: relative;
+}
+
+.gamer-nyan-track {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gamer-rainbow-beam {
+  position: absolute;
+  left: 0;
+  right: 92px;
+  height: 22px;
+  border-radius: 3px;
+  background: linear-gradient(
+    180deg,
+    #ff1e56 0% 16.6%,
+    #ff9a00 16.6% 33.3%,
+    #fff600 33.3% 50%,
+    #39ff14 50% 66.6%,
+    #00d4ff 66.6% 83.3%,
+    #9d4edd 83.3% 100%
+  );
+  box-shadow: 0 0 14px rgba(0, 212, 255, 0.55), 0 0 24px rgba(255, 30, 86, 0.4);
+  opacity: 0.92;
+}
+
+.gamer-nyan-img {
+  position: relative;
+  height: 42px;
+  width: auto;
+  margin-left: auto;
+  margin-right: 12px;
+  z-index: 2;
+  image-rendering: auto;
+  filter: drop-shadow(0 0 10px rgba(255, 105, 180, 0.85));
+  animation: nyanBob 0.75s ease-in-out infinite;
+}
+
+.gamer-spark {
+  position: absolute;
+  color: #ffffff;
+  font-size: 13px;
+  text-shadow: 0 0 8px #38bdf8, 0 0 14px #f472b6;
+  animation: pulseDot 1.3s ease-in-out infinite;
+}
+
+.gamer-spark.s1 { top: 2px; left: 8%; animation-delay: 0s; }
+.gamer-spark.s2 { bottom: 2px; right: 4px; animation-delay: 0.4s; }
+.gamer-spark.s3 { top: 4px; right: 118px; animation-delay: 0.8s; }
+
+/* Active Gamer Mode Body Backdrop & Neon Shell */
+body.rgb-gamer-mode {
+  background-color: #060312;
+  background-image:
+    radial-gradient(ellipse at 50% 10%, rgba(168, 85, 247, 0.2), transparent 60%),
+    url("gamer/bg_gamer.webp");
+  background-size: cover;
+  background-position: center bottom;
+  background-attachment: fixed;
+  background-repeat: no-repeat;
+}
+
+body.rgb-gamer-mode .app-shell {
+  position: relative;
+  z-index: 5;
+}
+
+body.rgb-gamer-mode .workspace {
+  position: relative;
+  z-index: 10;
+  padding-left: 68px;
+  padding-right: 68px;
+}
+
+body.rgb-gamer-mode .topbar {
+  background: rgba(8, 6, 24, 0.88);
+  border-bottom: 2px solid transparent;
+  border-image: linear-gradient(90deg, #ff0080, #ffae00, #39ff14, #00e5ff, #8b5cf6, #ff0080) 1;
+  box-shadow: 0 4px 26px rgba(168, 85, 247, 0.35);
+}
+
+body.rgb-gamer-mode .tabbar {
+  background: rgba(9, 7, 26, 0.84);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+body.rgb-gamer-mode .tab-btn.active {
+  color: #ffffff;
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.35), rgba(168, 85, 247, 0.35));
+  border-bottom-color: #00f5ff;
+  text-shadow: 0 0 10px rgba(0, 245, 255, 0.85);
+}
+
+/* Animated Rotating Rainbow RGB Borders on Cards with Crisp Translucent Dark Interiors */
+body.rgb-gamer-mode .card,
+body.rgb-gamer-mode .kpi-card,
+body.rgb-gamer-mode .run-banner,
+body.rgb-gamer-mode .gpu-pill {
+  background:
+    linear-gradient(rgba(8, 11, 24, 0.90), rgba(10, 14, 30, 0.90)) padding-box,
+    conic-gradient(
+      from var(--rgb-angle),
+      #ff007f,
+      #ff9900,
+      #ffe600,
+      #39ff14,
+      #00e5ff,
+      #7c3aed,
+      #ff007f
+    ) border-box;
+  border: 2px solid transparent;
+  animation: rgbBorderSpin 4.5s linear infinite;
+  box-shadow:
+    0 0 18px rgba(139, 92, 246, 0.28),
+    0 0 28px rgba(0, 229, 255, 0.16),
+    inset 0 0 20px rgba(15, 23, 42, 0.65);
+}
+
+body.rgb-gamer-mode .card-title {
+  color: #f8fafc;
+  text-shadow: 0 0 10px rgba(56, 189, 248, 0.55);
+}
+
+body.rgb-gamer-mode .studio-comp-card,
+body.rgb-gamer-mode .studio-preset-card,
+body.rgb-gamer-mode .health-metric-tile,
+body.rgb-gamer-mode .diff-badge-tile {
+  background: rgba(8, 12, 26, 0.92);
+  border-color: rgba(0, 229, 255, 0.35);
+}
+
+body.rgb-gamer-mode .btn-primary {
+  background: linear-gradient(90deg, #06b6d4, #8b5cf6, #ec4899);
+  background-size: 200% 200%;
+  animation: rgbHueFlow 4s ease infinite;
+  box-shadow: 0 0 16px rgba(236, 72, 153, 0.45);
+}
+
+/* Edge Floating Stickers Layer (pointer-events: none — NEVER blocks buttons or sliders!) */
+.gamer-mode-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 32;
+  overflow: hidden;
+}
+
+.gamer-sticker {
+  position: fixed;
+  pointer-events: none;
+  user-select: none;
+}
+
+.gamer-mlg-badge {
+  top: 122px;
+  left: 8px;
+  width: 78px;
+  transform: rotate(-10deg);
+  filter: drop-shadow(0 0 12px rgba(59, 130, 246, 0.8)) drop-shadow(0 0 16px rgba(239, 68, 68, 0.6));
+}
+
+.gamer-mlg-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.gamer-shades-left {
+  top: 215px;
+  left: 6px;
+  width: 82px;
+  transform: rotate(-14deg);
+  filter: drop-shadow(0 0 8px rgba(0, 229, 255, 0.85));
+}
+
+.gamer-dew-left {
+  bottom: 138px;
+  left: 4px;
+  height: 118px;
+  width: auto;
+  filter: drop-shadow(0 0 14px rgba(57, 255, 20, 0.78));
+  animation: gamerFloatSlow 4.2s ease-in-out infinite;
+}
+
+.gamer-flame-left {
+  bottom: 14px;
+  left: 10px;
+  height: 78px;
+  width: auto;
+  animation: gamerFlameFlicker 1.9s ease-in-out infinite;
+}
+
+.gamer-chip-right {
+  top: 138px;
+  right: 8px;
+  height: 78px;
+  width: auto;
+  filter: drop-shadow(0 0 14px rgba(251, 146, 60, 0.85));
+  animation: gamerFloatRight 4.6s ease-in-out infinite;
+}
+
+.gamer-hitmarker-right {
+  top: 248px;
+  right: 12px;
+  width: 60px;
+  height: 60px;
+  filter: drop-shadow(0 0 12px rgba(57, 255, 20, 0.9));
+  animation: hitmarkerSpin 3.4s ease-in-out infinite;
+}
+
+.gamer-hitmarker-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.gamer-shades-right {
+  top: 332px;
+  right: 6px;
+  width: 80px;
+  transform: rotate(12deg);
+  filter: drop-shadow(0 0 8px rgba(236, 72, 153, 0.85));
+}
+
+.gamer-flame-right {
+  top: 398px;
+  right: 12px;
+  height: 70px;
+  width: auto;
+  animation: gamerFlameFlicker 2.1s ease-in-out infinite 0.5s;
+}
+
+/* Bottom-Right RGB Doge + Vibrant Comic-Sans Callouts */
+.gamer-doge-corner {
+  position: fixed;
+  right: 2px;
+  bottom: 0;
+  width: 220px;
+  height: 196px;
+  pointer-events: none;
+  z-index: 35;
+}
+
+.gamer-doge-img {
+  position: absolute;
+  right: 4px;
+  bottom: 0;
+  height: 176px;
+  width: auto;
+  filter: drop-shadow(0 0 18px rgba(168, 85, 247, 0.7)) drop-shadow(0 0 28px rgba(0, 229, 255, 0.45));
+}
+
+.doge-callout {
+  position: absolute;
+  font-family: "Comic Sans MS", "Chalkboard SE", "Marker Felt", cursive, sans-serif;
+  font-weight: 900;
+  font-size: 16px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  text-shadow:
+    -2px -2px 0 #050816,
+    2px -2px 0 #050816,
+    -2px 2px 0 #050816,
+    2px 2px 0 #050816,
+    0 0 12px currentColor;
+  z-index: 36;
+}
+
+.doge-c1 {
+  top: 22px;
+  left: -4px;
+  color: #fde047;
+  font-size: 19px;
+  transform: rotate(-12deg);
+}
+
+.doge-c2 {
+  top: 62px;
+  left: -34px;
+  color: #ff2e93;
+  transform: rotate(-8deg);
+}
+
+.doge-c3 {
+  top: 4px;
+  right: 12px;
+  color: #39ff14;
+  transform: rotate(7deg);
+}
+
+.doge-c3.sps-pulse {
+  animation: dogePulse 1.2s ease-in-out infinite;
+}
+
+.doge-c4 {
+  top: 44px;
+  right: -2px;
+  color: #00f5ff;
+  transform: rotate(-6deg);
+}
+
+@media (max-width: 1180px) {
+  body.rgb-gamer-mode .workspace {
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+  .gamer-mlg-badge,
+  .gamer-shades-left,
+  .gamer-dew-left,
+  .gamer-chip-right,
+  .gamer-hitmarker-right,
+  .gamer-shades-right,
+  .gamer-flame-right {
+    display: none;
+  }
+  .gamer-doge-corner {
+    width: 170px;
+    height: 155px;
+  }
+  .gamer-doge-img {
+    height: 145px;
   }
 }

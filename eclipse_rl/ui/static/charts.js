@@ -492,7 +492,297 @@
     }
   }
 
+  /**
+   * EclipseRadarChart — Zero-Dependency HiDPI Canvas2D 8-Axis Skill Radar
+   * Compares Checkpoint A (Cyan) vs Checkpoint B (Orange) on 0..100 normalized skill axes.
+   */
+  class EclipseRadarChart {
+    constructor(canvas, options) {
+      this.canvas = canvas;
+      this.ctx = canvas ? canvas.getContext("2d") : null;
+      this.options = Object.assign(
+        {
+          axes: [
+            { key: "kickoff_win_rate", label: "Kickoff" },
+            { key: "aerial_touch_rate", label: "Aerials" },
+            { key: "avg_shot_speed_kph", label: "Shot Speed" },
+            { key: "save_rate", label: "Saves" },
+            { key: "boost_efficiency", label: "Boost Eff." },
+            { key: "demo_rate", label: "Demos" },
+            { key: "supersonic_pct", label: "Supersonic" },
+            { key: "goal_share", label: "Goal Share" },
+          ],
+          colorA: "#38bdf8",
+          colorB: "#fb923c",
+          labelA: "Checkpoint A",
+          labelB: "Checkpoint B",
+          emptyText: "Select two checkpoints and click Compare",
+        },
+        options || {}
+      );
+      this.scoresA = null;
+      this.scoresB = null;
+      this._width = 0;
+      this._height = 0;
+      this._rafPending = false;
+      this.hoverAxis = -1;
+
+      this._onMouseMove = this._handleMouseMove.bind(this);
+      this._onMouseLeave = this._handleMouseLeave.bind(this);
+
+      if (this.canvas) {
+        this.canvas.addEventListener("mousemove", this._onMouseMove);
+        this.canvas.addEventListener("mouseleave", this._onMouseLeave);
+        if (typeof ResizeObserver !== "undefined") {
+          this._ro = new ResizeObserver(() => this.resize());
+          this._ro.observe(this.canvas.parentElement || this.canvas);
+        }
+        this.resize();
+      }
+    }
+
+    setComparison(scoresA, scoresB, meta) {
+      this.scoresA = scoresA && typeof scoresA === "object" ? scoresA : null;
+      this.scoresB = scoresB && typeof scoresB === "object" ? scoresB : null;
+      if (meta && meta.labelA) this.options.labelA = meta.labelA;
+      if (meta && meta.labelB) this.options.labelB = meta.labelB;
+      if (meta && Array.isArray(meta.axes) && meta.axes.length >= 3) {
+        this.options.axes = meta.axes;
+      }
+      this.scheduleRender();
+    }
+
+    resize() {
+      if (!this.canvas || !this.ctx) return;
+      const parent = this.canvas.parentElement;
+      const rect = parent ? parent.getBoundingClientRect() : this.canvas.getBoundingClientRect();
+      const w = Math.max(0, Math.floor(rect.width));
+      const h = Math.max(0, Math.floor(rect.height));
+      if (w === 0 || h === 0) return;
+
+      const dpr = Math.min(global.devicePixelRatio || 1, 2.5);
+      this._width = w;
+      this._height = h;
+      this.canvas.width = Math.round(w * dpr);
+      this.canvas.height = Math.round(h * dpr);
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.render();
+    }
+
+    scheduleRender() {
+      if (this._rafPending) return;
+      this._rafPending = true;
+      global.requestAnimationFrame(() => {
+        this._rafPending = false;
+        this.render();
+      });
+    }
+
+    _handleMouseMove(evt) {
+      if (!this.canvas || (!this.scoresA && !this.scoresB)) return;
+      const rect = this.canvas.getBoundingClientRect();
+      const mx = evt.clientX - rect.left;
+      const my = evt.clientY - rect.top;
+      const cx = this._width / 2;
+      const cy = this._height / 2;
+      const dx = mx - cx;
+      const dy = my - cy;
+      const dist = Math.hypot(dx, dy);
+      const radius = Math.max(30, Math.min(this._width, this._height) * 0.35);
+      if (dist > radius + 36) {
+        if (this.hoverAxis !== -1) {
+          this.hoverAxis = -1;
+          this.scheduleRender();
+        }
+        return;
+      }
+      const n = this.options.axes.length;
+      let angle = Math.atan2(dy, dx) + Math.PI / 2;
+      if (angle < 0) angle += Math.PI * 2;
+      const idx = Math.round((angle / (Math.PI * 2)) * n) % n;
+      if (idx !== this.hoverAxis) {
+        this.hoverAxis = idx;
+        this.scheduleRender();
+      }
+    }
+
+    _handleMouseLeave() {
+      if (this.hoverAxis !== -1) {
+        this.hoverAxis = -1;
+        this.scheduleRender();
+      }
+    }
+
+    _valFor(scores, axis) {
+      if (!scores) return null;
+      const raw = scores[axis.key] !== undefined ? scores[axis.key] : scores[axis.label];
+      if (raw === null || raw === undefined) return null;
+      const v = Number(raw);
+      return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : null;
+    }
+
+    render() {
+      if (!this.ctx || this._width === 0 || this._height === 0) return;
+      const ctx = this.ctx;
+      const w = this._width;
+      const h = this._height;
+      const axes = this.options.axes;
+      const n = axes.length;
+      const cx = w / 2;
+      const cy = h / 2 + 2;
+      const radius = Math.max(36, Math.min(w * 0.34, h * 0.36));
+
+      ctx.clearRect(0, 0, w, h);
+
+      // Concentric octagonal grid rings (25, 50, 75, 100)
+      const rings = [0.25, 0.5, 0.75, 1.0];
+      rings.forEach((rFrac, rIdx) => {
+        const r = radius * rFrac;
+        ctx.beginPath();
+        for (let i = 0; i < n; i++) {
+          const ang = -Math.PI / 2 + (i / n) * Math.PI * 2;
+          const x = cx + Math.cos(ang) * r;
+          const y = cy + Math.sin(ang) * r;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.strokeStyle = rIdx === rings.length - 1 ? "rgba(100, 116, 139, 0.55)" : "rgba(51, 65, 85, 0.65)";
+        ctx.lineWidth = rIdx === rings.length - 1 ? 1.25 : 1;
+        ctx.stroke();
+
+        // Ring numeric tick on top axis
+        ctx.fillStyle = "#64748b";
+        ctx.font = '500 9.5px "JetBrains Mono", ui-monospace, monospace';
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(String(Math.round(rFrac * 100)), cx + 4, cy - r + 2);
+      });
+
+      // Radial spokes & axis labels
+      for (let i = 0; i < n; i++) {
+        const ang = -Math.PI / 2 + (i / n) * Math.PI * 2;
+        const ex = cx + Math.cos(ang) * radius;
+        const ey = cy + Math.sin(ang) * radius;
+
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(ex, ey);
+        ctx.strokeStyle = i === this.hoverAxis ? "rgba(56, 189, 248, 0.7)" : "rgba(51, 65, 85, 0.6)";
+        ctx.lineWidth = i === this.hoverAxis ? 1.5 : 1;
+        ctx.stroke();
+
+        // Axis label
+        const lx = cx + Math.cos(ang) * (radius + 17);
+        const ly = cy + Math.sin(ang) * (radius + 15);
+        const cos = Math.cos(ang);
+        ctx.textAlign = Math.abs(cos) < 0.2 ? "center" : cos > 0 ? "left" : "right";
+        ctx.textBaseline = Math.abs(Math.sin(ang)) > 0.85 ? (Math.sin(ang) > 0 ? "top" : "bottom") : "middle";
+        ctx.font = (i === this.hoverAxis ? "700 " : "600 ") + '11px "Inter", system-ui, sans-serif';
+        ctx.fillStyle = i === this.hoverAxis ? "#f8fafc" : "#cbd5e1";
+        ctx.fillText(axes[i].label, lx, ly);
+      }
+
+      const hasA = this.scoresA && Object.keys(this.scoresA).length > 0;
+      const hasB = this.scoresB && Object.keys(this.scoresB).length > 0;
+
+      if (!hasA && !hasB) {
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = '500 11.5px "Inter", system-ui, sans-serif';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(this.options.emptyText, cx, cy);
+        return;
+      }
+
+      const drawPolygon = (scores, color) => {
+        if (!scores) return;
+        const pts = [];
+        for (let i = 0; i < n; i++) {
+          const val = this._valFor(scores, axes[i]);
+          const frac = val === null ? 0 : val / 100;
+          const ang = -Math.PI / 2 + (i / n) * Math.PI * 2;
+          pts.push({
+            x: cx + Math.cos(ang) * radius * frac,
+            y: cy + Math.sin(ang) * radius * frac,
+            val,
+          });
+        }
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          if (idx === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        });
+        ctx.closePath();
+        ctx.fillStyle = hexToRgba(color, 0.22);
+        ctx.fill();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+
+        pts.forEach((p, idx) => {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, idx === this.hoverAxis ? 5 : 3.4, 0, Math.PI * 2);
+          ctx.fillStyle = "#090d16";
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = color;
+          ctx.stroke();
+        });
+      };
+
+      if (hasA) drawPolygon(this.scoresA, this.options.colorA);
+      if (hasB) drawPolygon(this.scoresB, this.options.colorB);
+
+      // Hover tooltip for active axis
+      if (this.hoverAxis >= 0 && this.hoverAxis < n) {
+        const ax = axes[this.hoverAxis];
+        const va = this._valFor(this.scoresA, ax);
+        const vb = this._valFor(this.scoresB, ax);
+        const lines = [ax.label];
+        if (va !== null) lines.push("A: " + va.toFixed(1));
+        if (vb !== null) lines.push("B: " + vb.toFixed(1));
+        if (va !== null && vb !== null) {
+          const d = vb - va;
+          lines.push("Δ: " + (d >= 0 ? "+" : "") + d.toFixed(1));
+        }
+
+        ctx.font = '600 10.5px "JetBrains Mono", ui-monospace, monospace';
+        const boxW = Math.max(...lines.map((l) => ctx.measureText(l).width)) + 18;
+        const boxH = 12 + lines.length * 15;
+        const bx = 10;
+        const by = 10;
+
+        ctx.fillStyle = "rgba(9, 13, 22, 0.94)";
+        ctx.strokeStyle = "#334155";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by, boxW, boxH, 6);
+        else ctx.rect(bx, by, boxW, boxH);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        lines.forEach((line, idx) => {
+          ctx.fillStyle =
+            idx === 0 ? "#f8fafc" : idx === 1 ? this.options.colorA : idx === 2 ? this.options.colorB : "#34d399";
+          ctx.fillText(line, bx + 9, by + 7 + idx * 15);
+        });
+      }
+    }
+
+    destroy() {
+      if (this._ro) this._ro.disconnect();
+      if (this.canvas) {
+        this.canvas.removeEventListener("mousemove", this._onMouseMove);
+        this.canvas.removeEventListener("mouseleave", this._onMouseLeave);
+      }
+    }
+  }
+
   global.EclipseChart = EclipseChart;
+  global.EclipseRadarChart = EclipseRadarChart;
   global.EclipseChartUtils = {
     PALETTE,
     formatAxisNum,

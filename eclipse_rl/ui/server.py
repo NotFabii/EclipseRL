@@ -1,7 +1,9 @@
-"""EclipseRL v3.0 Web Control Panel HTTP + SSE server (Python stdlib only)."""
+"""EclipseRL v3.2 Web Control Panel HTTP + SSE server (Python stdlib only)."""
 from __future__ import annotations
 
+import inspect
 import json
+import math
 import mimetypes
 import os
 import queue
@@ -51,6 +53,88 @@ _MIME_OVERRIDES = {
 }
 
 
+_V32_HEALTH_SCALAR_KEYS = (
+    "signal_share_pct",
+    "b_crit",
+    "b_simple",
+    "grad_snr",
+    "weight_norm",
+    "dormant_frac",
+    "dormant_neurons_pct",
+    "lr",
+    "approx_kl",
+    "kl",
+    "kl_target",
+    "critic_lr",
+)
+
+_RADAR_AXES = [
+    ("kickoff_win_rate", "Kickoff"),
+    ("aerial_touch_rate", "Aerials"),
+    ("avg_shot_speed_kph", "Shot Speed"),
+    ("save_rate", "Saves"),
+    ("boost_efficiency", "Boost Eff."),
+    ("demo_rate", "Demos"),
+    ("supersonic_pct", "Supersonic"),
+    ("goal_share", "Goal Share"),
+]
+
+
+def _merge_v32_health_fields(rec: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    """Preserve optional v3.2 learner health, GNS/SNR, and auto-tuner fields on a metrics record."""
+    if not isinstance(raw, dict):
+        return rec
+    for key in _V32_HEALTH_SCALAR_KEYS:
+        if key in raw and raw[key] is not None and raw[key] != "":
+            try:
+                val = float(raw[key])
+                if not (math.isnan(val) or math.isinf(val)):
+                    rec[key] = val
+            except (TypeError, ValueError):
+                pass
+    if "b_crit" not in rec and "b_simple" in rec:
+        rec["b_crit"] = rec["b_simple"]
+    if "dormant_neurons_pct" not in rec and "dormant_frac" in rec:
+        df = rec["dormant_frac"]
+        rec["dormant_neurons_pct"] = df * 100.0 if df <= 1.0 else df
+    for ev_key in ("tuner_events", "auto_tuner_events"):
+        ev = raw.get(ev_key)
+        if isinstance(ev, list):
+            rec["tuner_events"] = ev[-20:]
+            break
+    return rec
+
+
+def _extract_radar_scores(report: Any) -> dict[str, float]:
+    """Extract normalized 0..100 scores keyed by canonical axis names from a SkillRadarReport or dict."""
+    if report is None:
+        return {}
+    if hasattr(report, "to_dict") and callable(report.to_dict):
+        report = report.to_dict()
+    if not isinstance(report, dict):
+        return {}
+    scores_src = (
+        report.get("radar_scores_0_100")
+        or report.get("scores")
+        or report.get("radar")
+        or report
+    )
+    out: dict[str, float] = {}
+    if isinstance(scores_src, dict):
+        for axis_key, label in _RADAR_AXES:
+            val = scores_src.get(axis_key)
+            if val is None:
+                val = scores_src.get(label)
+            if val is not None:
+                try:
+                    fv = float(val)
+                    if not (math.isnan(fv) or math.isinf(fv)):
+                        out[axis_key] = round(max(0.0, min(100.0, fv)), 2)
+                except (TypeError, ValueError):
+                    pass
+    return out
+
+
 class ControlPanelApp:
     """Shared application state for the Control Panel HTTP server."""
 
@@ -60,15 +144,226 @@ class ControlPanelApp:
         default_meshes: str = "",
         static_dir: str | os.PathLike[str] | None = None,
         train_script: str | os.PathLike[str] | None = None,
+        custom_css: str | os.PathLike[str] | None = None,
     ):
         self.runs_dir = Path(runs_dir).resolve()
         self.default_meshes = str(default_meshes or "")
         self.static_dir = Path(static_dir).resolve() if static_dir else _STATIC_DEFAULT
+        self.custom_css_path: Path | None = Path(custom_css).expanduser().resolve() if custom_css else None
         self.runs = RunManager(self.runs_dir, default_meshes=self.default_meshes, train_script=train_script)
         self.preview = PreviewManager(default_meshes=self.default_meshes)
         self.benchmark = BenchmarkManager(default_meshes=self.default_meshes)
         self.studio = StudioStore(self.runs_dir)
         self.shutdown_event = threading.Event()
+
+    def read_custom_css(self) -> tuple[str, bool]:
+        """Read configured ``--custom-css`` file live from disk. Returns ``(css_text, active)``."""
+        if self.custom_css_path is None:
+            return "", False
+        try:
+            if self.custom_css_path.is_file():
+                return self.custom_css_path.read_text(encoding="utf-8", errors="replace"), True
+        except OSError:
+            pass
+        return "", False
+
+    def resolve_checkpoint_path(self, raw_path: str, run_id: str | None = None) -> Path:
+        """Resolve a checkpoint path safely (absolute or relative to a run directory / runs_dir)."""
+        text = str(raw_path or "").strip()
+        if not text:
+            raise ValueError("Checkpoint path must not be empty")
+        if "\x00" in text:
+            raise ValueError("Invalid checkpoint path")
+        p = Path(text)
+        if p.is_absolute():
+            return p.resolve()
+        if run_id:
+            if "/" in run_id or "\\" in run_id or ".." in run_id:
+                raise ValueError(f"Invalid run_id: {run_id!r}")
+            run_root = (self.runs_dir / run_id).resolve()
+            try:
+                run_root.relative_to(self.runs_dir)
+            except ValueError as exc:
+                raise ValueError(f"Invalid run_id: {run_id!r}") from exc
+            cand = (run_root / text).resolve()
+            try:
+                cand.relative_to(run_root)
+            except ValueError as exc:
+                raise ValueError("Checkpoint path escapes run directory") from exc
+            if cand.is_file():
+                return cand
+            cand_ckpt = (run_root / "checkpoints" / text).resolve()
+            try:
+                cand_ckpt.relative_to(run_root)
+            except ValueError:
+                pass
+            else:
+                if cand_ckpt.is_file():
+                    return cand_ckpt
+            return cand
+        cand = (self.runs_dir / text).resolve()
+        if cand.is_file():
+            return cand
+        return p.resolve()
+
+    def get_enriched_metrics(self, run_id: str) -> list[dict[str, Any]]:
+        """Return run metrics enriched with optional v3.2 GNS/SNR & auto-tuner fields from metrics.jsonl."""
+        history = self.runs.get_metrics(run_id)
+        try:
+            run_dir = (self.runs_dir / run_id).resolve()
+            run_dir.relative_to(self.runs_dir)
+        except ValueError:
+            return history
+        metrics_path = run_dir / "metrics.jsonl"
+        if not metrics_path.is_file():
+            return history
+        raw_rows: list[dict[str, Any]] = []
+        try:
+            with open(metrics_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            raw_rows.append(obj)
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            return history
+        if not raw_rows:
+            return history
+        by_step = {}
+        for idx, raw in enumerate(raw_rows):
+            step_val = raw.get("step", raw.get("steps", raw.get("iteration", idx)))
+            try:
+                by_step[int(float(step_val))] = raw
+            except (TypeError, ValueError):
+                pass
+        for idx, rec in enumerate(history):
+            raw = by_step.get(rec.get("step"))
+            if raw is None and idx < len(raw_rows):
+                raw = raw_rows[idx]
+            if raw is not None:
+                _merge_v32_health_fields(rec, raw)
+        return history
+
+    def compare_checkpoints_api(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Compare two checkpoints via ``eclipse_rl.analytics.compare_checkpoints`` when available."""
+        raw_a = payload.get("ckpt_a") or payload.get("checkpoint_a") or ""
+        raw_b = payload.get("ckpt_b") or payload.get("checkpoint_b") or ""
+        run_id = payload.get("run_id") or None
+        if not str(raw_a).strip() or not str(raw_b).strip():
+            raise ValueError("Both 'ckpt_a' and 'ckpt_b' checkpoint paths are required")
+
+        path_a = self.resolve_checkpoint_path(str(raw_a), run_id=run_id)
+        path_b = self.resolve_checkpoint_path(str(raw_b), run_id=run_id)
+        if not path_a.is_file():
+            raise FileNotFoundError(f"Checkpoint A not found: {raw_a}")
+        if not path_b.is_file():
+            raise FileNotFoundError(f"Checkpoint B not found: {raw_b}")
+
+        compare_fn = None
+        try:
+            from .. import analytics as _analytics_mod
+            compare_fn = getattr(_analytics_mod, "compare_checkpoints", None)
+        except Exception:
+            compare_fn = None
+
+        axes_meta = [{"key": k, "label": lbl} for k, lbl in _RADAR_AXES]
+
+        if callable(compare_fn):
+            sig = inspect.signature(compare_fn)
+            kwargs: dict[str, Any] = {}
+            mesh_val = payload.get("mesh_dir") or payload.get("meshes") or self.default_meshes or None
+            opt_candidates = {
+                "mesh_dir": mesh_val,
+                "meshes": mesh_val,
+                "meshes_path": mesh_val,
+                "mode": payload.get("mode", "soccar"),
+                "team_size": int(payload.get("team_size", 1) or 1),
+                "n_sims": int(payload.get("n_sims", 32) or 32),
+                "seconds": float(payload.get("seconds", 15.0) or 15.0),
+                "seed": int(payload.get("seed", 0) or 0),
+                "deterministic": bool(payload.get("deterministic", True)),
+                "record_highlights": bool(payload.get("record_highlights", False)),
+                "steps": int(payload.get("steps", 600) or 600),
+                "n_steps": int(payload.get("steps", 600) or 600),
+                "num_steps": int(payload.get("steps", 600) or 600),
+            }
+            for k, v in opt_candidates.items():
+                if k in sig.parameters and v is not None:
+                    kwargs[k] = v
+            res = compare_fn(str(path_a), str(path_b), **kwargs)
+            data = res.to_dict() if hasattr(res, "to_dict") and callable(res.to_dict) else (res if isinstance(res, dict) else {})
+
+            rep_a = data.get("radar_a") or data.get("report_a") or data.get("skill_a") or {}
+            rep_b = data.get("radar_b") or data.get("report_b") or data.get("skill_b") or {}
+            scores_a = _extract_radar_scores(rep_a)
+            scores_b = _extract_radar_scores(rep_b)
+            # Prefer radar_deltas (0..100 scale matching radar_scores_0_100), fallback to scores_b - scores_a
+            radar_deltas_raw = data.get("radar_deltas") if isinstance(data.get("radar_deltas"), dict) else {}
+            deltas: dict[str, float] = {}
+            for axis_key, _ in _RADAR_AXES:
+                if axis_key in radar_deltas_raw:
+                    try:
+                        deltas[axis_key] = round(float(radar_deltas_raw[axis_key]), 2)
+                        continue
+                    except (TypeError, ValueError):
+                        pass
+                if axis_key in scores_a and axis_key in scores_b:
+                    deltas[axis_key] = round(scores_b[axis_key] - scores_a[axis_key], 2)
+
+            h2h = data.get("head_to_head") if isinstance(data.get("head_to_head"), dict) else {}
+            goals_a = data.get("goals_a", h2h.get("goals_a"))
+            goals_b = data.get("goals_b", h2h.get("goals_b"))
+            goal_share_a = data.get("goal_share_a", h2h.get("goal_share_a"))
+            agreement = data.get("action_agreement_pct", data.get("agreement_pct"))
+            mean_kl = data.get("mean_policy_kl", data.get("policy_kl", data.get("mean_kl")))
+            return {
+                "ok": True,
+                "available": True,
+                "ckpt_a": data.get("name_a") or path_a.name,
+                "ckpt_b": data.get("name_b") or path_b.name,
+                "name_a": data.get("name_a") or path_a.name,
+                "name_b": data.get("name_b") or path_b.name,
+                "axes": axes_meta,
+                "scores_a": scores_a,
+                "scores_b": scores_b,
+                "radar_a": rep_a,
+                "radar_b": rep_b,
+                "radar_deltas": deltas,
+                "deltas": deltas,
+                "raw_deltas": data.get("deltas") if isinstance(data.get("deltas"), dict) else {},
+                "action_agreement_pct": None if agreement is None else round(float(agreement), 2),
+                "mean_policy_kl": None if mean_kl is None else round(float(mean_kl), 6),
+                "kl_samples": data.get("kl_samples"),
+                "head_to_head": h2h,
+                "goals_a": goals_a,
+                "goals_b": goals_b,
+                "goal_share_a": goal_share_a,
+                "highlights": data.get("highlights"),
+                "raw": data,
+            }
+
+        # Clean fallback when eclipse_rl.analytics is not yet installed/merged
+        return {
+            "ok": True,
+            "available": False,
+            "ckpt_a": path_a.name,
+            "ckpt_b": path_b.name,
+            "axes": axes_meta,
+            "scores_a": {},
+            "scores_b": {},
+            "deltas": {},
+            "action_agreement_pct": None,
+            "mean_policy_kl": None,
+            "goals_a": None,
+            "goals_b": None,
+            "goal_share_a": None,
+            "message": "eclipse_rl.analytics.compare_checkpoints is not available in this environment.",
+        }
 
     def close(self) -> None:
         self.shutdown_event.set()
@@ -196,13 +491,31 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/health":
+                _, css_active = self.app.read_custom_css()
                 self._send_json({
                     "ok": True,
                     "version": VERSION,
                     "gpu": get_gpu_stats(),
                     "modes": list(MODES),
                     "default_meshes": self.app.default_meshes,
+                    "custom_css_active": css_active,
                 })
+                return
+
+            if path == "/api/custom-css":
+                css_text, css_active = self.app.read_custom_css()
+                body = css_text.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "text/css; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Eclipse-Custom-CSS", "1" if css_active else "0")
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
                 return
 
             if path == "/api/runs":
@@ -235,7 +548,7 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
                     run_id = urllib.parse.unquote(rest[0])
                     action = rest[1]
                     if action == "metrics":
-                        self._send_json({"history": self.app.runs.get_metrics(run_id)})
+                        self._send_json({"history": self.app.get_enriched_metrics(run_id)})
                         return
                     if action == "logs":
                         limit = int(query.get("limit", ["500"])[0])
@@ -358,6 +671,10 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
                 name = body.get("name")
                 recipe = body.get("recipe") if isinstance(body.get("recipe"), dict) else body
                 self._send_json(self.app.studio.export_recipe(kind=kind, name=name, recipe=recipe))
+                return
+
+            if path == "/api/analytics/compare":
+                self._send_json(self.app.compare_checkpoints_api(body))
                 return
 
             if path.startswith("/api/runs/"):
@@ -600,7 +917,10 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
                                 try:
                                     raw = json.loads(line)
                                     if isinstance(raw, dict):
-                                        rec = normalize_metrics_record(raw.get("step"), raw)
+                                        rec = _merge_v32_health_fields(
+                                            normalize_metrics_record(raw.get("step"), raw),
+                                            raw,
+                                        )
                                         if not self._write_sse({"type": "metrics", "payload": rec}):
                                             return
                                         sent_any = True
@@ -629,7 +949,19 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ static files
     def _serve_static(self, req_path: str) -> None:
-        rel = urllib.parse.unquote(req_path).lstrip("/")
+        raw_unquoted = urllib.parse.unquote(req_path)
+        double_unquoted = urllib.parse.unquote(raw_unquoted)
+        if "\x00" in raw_unquoted or "\x00" in double_unquoted or "\\" in raw_unquoted or "\\" in double_unquoted:
+            self._send_error_json(403, "Forbidden path")
+            return
+        parts_check = [p for p in double_unquoted.split("/") if p]
+        if any(p == ".." for p in parts_check):
+            self._send_error_json(403, "Forbidden path")
+            return
+
+        rel = raw_unquoted.lstrip("/")
+        if rel.startswith("static/"):
+            rel = rel[len("static/"):]
         if not rel or rel.endswith("/"):
             rel = rel + "index.html"
         static_root = self.app.static_dir
@@ -647,7 +979,8 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
             self._send_cors_headers()
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-cache")
+            cache_hdr = "public, max-age=3600" if target.suffix.lower() in (".webp", ".png", ".jpg", ".jpeg", ".ico") else "no-cache"
+            self.send_header("Cache-Control", cache_hdr)
             self.end_headers()
             try:
                 self.wfile.write(data)
@@ -658,9 +991,9 @@ class _ControlPanelHandler(BaseHTTPRequestHandler):
         if rel == "index.html":
             # Minimal fallback when static frontend is not staged yet
             html = (
-                "<!doctype html><html><head><meta charset='utf-8'><title>EclipseRL v3.0 Control Panel</title></head>"
+                "<!doctype html><html><head><meta charset='utf-8'><title>EclipseRL v3.2 Control Panel</title></head>"
                 "<body style='background:#090d16;color:#e2e8f0;font-family:system-ui,sans-serif;padding:2rem'>"
-                "<h1>EclipseRL v3.0 Control Panel API</h1>"
+                "<h1>EclipseRL v3.2 Control Panel API</h1>"
                 "<p>Backend is running. Place frontend assets in <code>eclipse_rl/ui/static/</code>.</p>"
                 "</body></html>"
             ).encode("utf-8")
@@ -685,6 +1018,7 @@ def create_server(
     default_meshes: str = "",
     static_dir: str | os.PathLike[str] | None = None,
     train_script: str | os.PathLike[str] | None = None,
+    custom_css: str | os.PathLike[str] | None = None,
 ) -> ControlPanelServer:
     """Create a configured ``ControlPanelServer`` ready to ``serve_forever()``."""
     app = ControlPanelApp(
@@ -692,6 +1026,7 @@ def create_server(
         default_meshes=default_meshes,
         static_dir=static_dir,
         train_script=train_script,
+        custom_css=custom_css,
     )
     return ControlPanelServer((host, int(port)), app)
 
@@ -702,9 +1037,16 @@ def run_server(
     runs_dir: str | os.PathLike[str] = "runs",
     meshes: str = "",
     open_browser: bool = True,
+    custom_css: str | os.PathLike[str] | None = None,
 ) -> None:
     """Start the Control Panel server and block until KeyboardInterrupt."""
-    server = create_server(host=host, port=port, runs_dir=runs_dir, default_meshes=meshes)
+    server = create_server(
+        host=host,
+        port=port,
+        runs_dir=runs_dir,
+        default_meshes=meshes,
+        custom_css=custom_css,
+    )
     actual_host, actual_port = server.server_address[:2]
     url = f"http://{actual_host}:{actual_port}/"
     gpu = get_gpu_stats()
@@ -713,6 +1055,8 @@ def run_server(
     print(f"  Runs: {server.app.runs_dir}", flush=True)
     if meshes:
         print(f"  Meshes: {meshes}", flush=True)
+    if server.app.custom_css_path:
+        print(f"  Custom CSS: {server.app.custom_css_path}", flush=True)
     if open_browser:
         try:
             import webbrowser

@@ -361,6 +361,166 @@
         { key: "elo", label: "Bradley-Terry Elo", color: "#38bdf8", axis: "left", fill: true, digits: 1 },
       ],
     });
+
+    if (global.EclipseRadarChart && $("chart-skill-radar")) {
+      state.charts.skillRadar = new global.EclipseRadarChart($("chart-skill-radar"), {
+        emptyText: "Select Checkpoint A & B and click Compare",
+      });
+    }
+  }
+
+  function updateLearnerHealthUi(hist) {
+    const badge = $("health-status-badge");
+    const sigEl = $("diag-signal-share");
+    const sigTag = $("diag-signal-tag");
+    const sigBar = $("diag-signal-bar");
+    const bcritEl = $("diag-b-crit");
+    const snrEl = $("diag-grad-snr");
+    const wnormEl = $("diag-weight-norm");
+    const dormEl = $("diag-dormant");
+    const lrKlEl = $("diag-lr-kl");
+    const lrKlSub = $("diag-lr-kl-sub");
+    const eventsEl = $("diag-tuner-events");
+
+    if (!sigEl) return;
+
+    const resetAll = () => {
+      sigEl.textContent = "\u2014";
+      if (sigTag) sigTag.textContent = "\u2014";
+      if (sigBar) sigBar.style.width = "0%";
+      if (bcritEl) bcritEl.textContent = "\u2014";
+      if (snrEl) snrEl.textContent = "\u2014";
+      if (wnormEl) wnormEl.textContent = "\u2014";
+      if (dormEl) dormEl.textContent = "\u2014";
+      if (lrKlEl) lrKlEl.textContent = "\u2014";
+      if (lrKlSub) lrKlSub.textContent = "Adaptive optimizer state";
+      if (badge) {
+        badge.textContent = "Awaiting v3.2 Telemetry";
+        badge.className = "badge badge-slate";
+      }
+      if (eventsEl) {
+        eventsEl.innerHTML = '<span class="tuner-event-empty">No auto-tuner events recorded yet.</span>';
+      }
+    };
+
+    if (!Array.isArray(hist) || !hist.length) {
+      resetAll();
+      return;
+    }
+
+    // Find latest valid values across recent records
+    const findLatest = (keys) => {
+      for (let i = hist.length - 1; i >= Math.max(0, hist.length - 25); i--) {
+        const rec = hist[i];
+        if (!rec) continue;
+        for (let k = 0; k < keys.length; k++) {
+          const val = rec[keys[k]];
+          if (val !== undefined && val !== null && val !== "" && Number.isFinite(Number(val))) {
+            return Number(val);
+          }
+        }
+      }
+      return null;
+    };
+
+    const sigShare = findLatest(["signal_share_pct"]);
+    const bCrit = findLatest(["b_crit", "b_simple"]);
+    const gradSnr = findLatest(["grad_snr"]);
+    const weightNorm = findLatest(["weight_norm"]);
+    let dormantPct = findLatest(["dormant_neurons_pct"]);
+    if (dormantPct === null) {
+      const df = findLatest(["dormant_frac"]);
+      if (df !== null) dormantPct = df <= 1.0 ? df * 100.0 : df;
+    }
+    const activeLr = findLatest(["lr"]);
+    const activeKl = findLatest(["kl", "approx_kl"]);
+
+    // Collect recent auto-tuner events
+    const collectedEvents = [];
+    for (let i = Math.max(0, hist.length - 60); i < hist.length; i++) {
+      const evs = hist[i] && (hist[i].tuner_events || hist[i].auto_tuner_events);
+      if (Array.isArray(evs)) {
+        evs.forEach((ev) => collectedEvents.push({ step: hist[i].step, ev }));
+      }
+    }
+
+    const hasAnyV32 =
+      sigShare !== null ||
+      bCrit !== null ||
+      gradSnr !== null ||
+      weightNorm !== null ||
+      dormantPct !== null ||
+      collectedEvents.length > 0;
+
+    if (sigShare !== null) {
+      const clamped = Math.max(0, Math.min(100, sigShare));
+      sigEl.textContent = clamped.toFixed(1) + "%";
+      if (sigBar) sigBar.style.width = clamped.toFixed(1) + "%";
+      if (sigTag) sigTag.textContent = clamped >= 35 ? "Strong" : clamped >= 15 ? "Moderate" : "Noisy";
+    } else {
+      sigEl.textContent = "\u2014";
+      if (sigBar) sigBar.style.width = "0%";
+      if (sigTag) sigTag.textContent = "n/a";
+    }
+
+    if (bcritEl) bcritEl.textContent = bCrit !== null ? fmtCompact(bCrit) : "\u2014";
+    if (snrEl) snrEl.textContent = gradSnr !== null ? fmtFixed(gradSnr, 3) : "\u2014";
+    if (wnormEl) wnormEl.textContent = weightNorm !== null ? fmtFixed(weightNorm, 2) : "\u2014";
+    if (dormEl) dormEl.textContent = dormantPct !== null ? fmtFixed(dormantPct, 1) + "%" : "\u2014";
+
+    if (lrKlEl) {
+      const lrStr = activeLr !== null ? activeLr.toExponential(1) : "\u2014";
+      const klStr = activeKl !== null ? fmtFixed(activeKl, 4) : "\u2014";
+      lrKlEl.textContent = activeLr !== null || activeKl !== null ? lrStr + " / " + klStr : "\u2014";
+    }
+    if (lrKlSub) {
+      lrKlSub.textContent = activeLr !== null ? "LR " + activeLr.toPrecision(3) + " · Approx KL" : "Adaptive optimizer state";
+    }
+
+    if (badge) {
+      if (!hasAnyV32) {
+        badge.textContent = "Legacy Run (No GNS)";
+        badge.className = "badge badge-slate";
+      } else if (activeKl !== null && activeKl > 0.05) {
+        badge.textContent = "High KL Drift";
+        badge.className = "badge badge-rose";
+      } else if (sigShare !== null && sigShare < 15) {
+        badge.textContent = "Low Signal Share";
+        badge.className = "badge badge-amber";
+      } else if (dormantPct !== null && dormantPct > 25) {
+        badge.textContent = "Dormant Units High";
+        badge.className = "badge badge-amber";
+      } else {
+        badge.textContent = "Healthy";
+        badge.className = "badge badge-emerald";
+      }
+    }
+
+    if (eventsEl) {
+      if (!collectedEvents.length) {
+        eventsEl.innerHTML = '<span class="tuner-event-empty">No auto-tuner events recorded yet.</span>';
+      } else {
+        const recent = collectedEvents.slice(-8).reverse();
+        eventsEl.innerHTML = recent
+          .map((item) => {
+            const ev = item.ev;
+            const text =
+              typeof ev === "string"
+                ? ev
+                : (ev.kind || ev.action || ev.event || "tune") +
+                  (ev.reason ? ": " + ev.reason : "") +
+                  (ev.lr !== undefined ? " (lr=" + Number(ev.lr).toExponential(1) + ")" : "");
+            const stepTag = item.step !== undefined ? fmtCompact(item.step) : "";
+            return (
+              '<span class="tuner-event-pill">' +
+              (stepTag ? '<span class="mono-stat">' + escapeHtml(stepTag) + "</span> " : "") +
+              escapeHtml(text) +
+              "</span>"
+            );
+          })
+          .join("");
+      }
+    }
   }
 
   function updateDashboardFromMetrics() {
@@ -380,6 +540,10 @@
       if (state.charts.reward) state.charts.reward.setData([]);
       if (state.charts.entropy) state.charts.entropy.setData([]);
       if (state.charts.critic) state.charts.critic.setData([]);
+      updateLearnerHealthUi([]);
+      if (global.EclipseGamerMode && typeof global.EclipseGamerMode.updateLiveSps === "function") {
+        global.EclipseGamerMode.updateLiveSps(null);
+      }
       return;
     }
 
@@ -479,6 +643,10 @@
     if (state.charts.sps) state.charts.sps.setData(spsPts);
     if (state.charts.entropy) state.charts.entropy.setData(entPts);
     if (state.charts.critic) state.charts.critic.setData(critPts);
+    updateLearnerHealthUi(hist);
+    if (global.EclipseGamerMode && typeof global.EclipseGamerMode.updateLiveSps === "function") {
+      global.EclipseGamerMode.updateLiveSps(latest.sps);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1775,6 +1943,9 @@
     const matchups = Array.isArray(state.league.matchups) ? state.league.matchups : [];
     $("league-matchup-count").textContent = String(matchups.length);
 
+    // Sync Checkpoint Diff datalist options & helpful defaults
+    syncDiffCheckpointOptions();
+
     // Checkpoints table
     const tbody = $("checkpoints-tbody");
     if (!tbody) return;
@@ -2026,6 +2197,176 @@
     $("btn-refresh-league").addEventListener("click", () => {
       if (state.selectedRunId) refreshLeagueAndCheckpoints(state.selectedRunId);
     });
+    const compareBtn = $("btn-compare-ckpts");
+    if (compareBtn) {
+      compareBtn.addEventListener("click", runCheckpointComparison);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // v3.2 8-Axis Skill Radar & Checkpoint Diff
+  // ---------------------------------------------------------------------------
+  const DEFAULT_RADAR_AXES = [
+    { key: "kickoff_win_rate", label: "Kickoff" },
+    { key: "aerial_touch_rate", label: "Aerials" },
+    { key: "avg_shot_speed_kph", label: "Shot Speed" },
+    { key: "save_rate", label: "Saves" },
+    { key: "boost_efficiency", label: "Boost Eff." },
+    { key: "demo_rate", label: "Demos" },
+    { key: "supersonic_pct", label: "Supersonic" },
+    { key: "goal_share", label: "Goal Share" },
+  ];
+
+  function syncDiffCheckpointOptions() {
+    const dl = $("diff-ckpt-options");
+    const inA = $("diff-ckpt-a");
+    const inB = $("diff-ckpt-b");
+    if (!dl) return;
+    dl.innerHTML = "";
+    state.checkpoints.forEach((c) => {
+      const opt = document.createElement("option");
+      opt.value = c.path || c.name || "";
+      if (c.name) opt.label = c.name;
+      dl.appendChild(opt);
+    });
+    if (inA && inB && state.checkpoints.length >= 2 && !inA.value && !inB.value) {
+      inA.value = state.checkpoints[state.checkpoints.length - 1].path || state.checkpoints[state.checkpoints.length - 1].name || "";
+      inB.value = state.checkpoints[0].path || state.checkpoints[0].name || "";
+    }
+  }
+
+  function renderCheckpointDiffResult(res) {
+    const badge = $("diff-status-badge");
+    const agrEl = $("diff-agreement");
+    const klEl = $("diff-kl");
+    const gsEl = $("diff-goal-share");
+    const tbody = $("diff-axes-tbody");
+    const lblA = $("radar-label-a");
+    const lblB = $("radar-label-b");
+
+    const axes = Array.isArray(res.axes) && res.axes.length ? res.axes : DEFAULT_RADAR_AXES;
+    const scoresA =
+      (res.scores_a && Object.keys(res.scores_a).length ? res.scores_a : null) ||
+      (res.radar_a && res.radar_a.radar_scores_0_100) ||
+      {};
+    const scoresB =
+      (res.scores_b && Object.keys(res.scores_b).length ? res.scores_b : null) ||
+      (res.radar_b && res.radar_b.radar_scores_0_100) ||
+      {};
+    const deltas = res.radar_deltas || res.deltas || {};
+
+    if (lblA) lblA.textContent = res.name_a || res.ckpt_a || "Checkpoint A";
+    if (lblB) lblB.textContent = res.name_b || res.ckpt_b || "Checkpoint B";
+
+    if (agrEl) {
+      agrEl.textContent =
+        res.action_agreement_pct !== null && res.action_agreement_pct !== undefined
+          ? Number(res.action_agreement_pct).toFixed(1) + "%"
+          : "\u2014";
+    }
+    if (klEl) {
+      klEl.textContent =
+        res.mean_policy_kl !== null && res.mean_policy_kl !== undefined
+          ? Number(res.mean_policy_kl).toFixed(4)
+          : "\u2014";
+    }
+    if (gsEl) {
+      if (res.goal_share_a !== null && res.goal_share_a !== undefined) {
+        const pct = Number(res.goal_share_a) <= 1 ? Number(res.goal_share_a) * 100 : Number(res.goal_share_a);
+        const scorePart =
+          res.goals_a !== null && res.goals_a !== undefined && res.goals_b !== null && res.goals_b !== undefined
+            ? " (" + res.goals_a + "-" + res.goals_b + ")"
+            : "";
+        gsEl.textContent = pct.toFixed(1) + "%" + scorePart;
+      } else {
+        gsEl.textContent = "\u2014";
+      }
+    }
+
+    if (state.charts.skillRadar) {
+      state.charts.skillRadar.setComparison(scoresA, scoresB, {
+        labelA: res.ckpt_a || "Checkpoint A",
+        labelB: res.ckpt_b || "Checkpoint B",
+        axes,
+      });
+    }
+
+    if (badge) {
+      if (res.available === false) {
+        badge.textContent = "Analytics Unavailable";
+        badge.className = "badge badge-amber";
+      } else {
+        badge.textContent = "Compared";
+        badge.className = "badge badge-emerald";
+      }
+    }
+
+    if (!tbody) return;
+    if (!Object.keys(scoresA).length && !Object.keys(scoresB).length) {
+      tbody.innerHTML =
+        '<tr class="empty-row"><td colspan="4">' +
+        escapeHtml(res.message || "No skill radar scores returned for these checkpoints.") +
+        "</td></tr>";
+      return;
+    }
+
+    tbody.innerHTML = axes
+      .map((ax) => {
+        const va = scoresA[ax.key];
+        const vb = scoresB[ax.key];
+        const d = deltas[ax.key] !== undefined ? Number(deltas[ax.key]) : va !== undefined && vb !== undefined ? Number(vb) - Number(va) : null;
+        const dClass = d === null ? "" : d > 0.05 ? "diff-delta-pos" : d < -0.05 ? "diff-delta-neg" : "";
+        const dStr = d === null ? "\u2014" : (d >= 0 ? "+" : "") + d.toFixed(1);
+        return (
+          "<tr>" +
+          "<td>" + escapeHtml(ax.label) + "</td>" +
+          '<td class="text-right mono accent-cyan">' + (va !== undefined ? Number(va).toFixed(1) : "\u2014") + "</td>" +
+          '<td class="text-right mono accent-orange">' + (vb !== undefined ? Number(vb).toFixed(1) : "\u2014") + "</td>" +
+          '<td class="text-right mono ' + dClass + '">' + escapeHtml(dStr) + "</td>" +
+          "</tr>"
+        );
+      })
+      .join("");
+  }
+
+  async function runCheckpointComparison() {
+    const ckptA = ($("diff-ckpt-a") ? $("diff-ckpt-a").value : "").trim();
+    const ckptB = ($("diff-ckpt-b") ? $("diff-ckpt-b").value : "").trim();
+    if (!ckptA || !ckptB) {
+      showToast("Enter or select both Checkpoint A and Checkpoint B paths.", "warn");
+      return;
+    }
+    const btn = $("btn-compare-ckpts");
+    const badge = $("diff-status-badge");
+    if (btn) btn.disabled = true;
+    if (badge) {
+      badge.textContent = "Comparing...";
+      badge.className = "badge badge-cyan";
+    }
+    try {
+      const res = await apiFetch("/api/analytics/compare", {
+        method: "POST",
+        body: {
+          ckpt_a: ckptA,
+          ckpt_b: ckptB,
+          run_id: state.selectedRunId || undefined,
+        },
+      });
+      renderCheckpointDiffResult(res);
+      if (res.available === false) {
+        showToast(res.message || "Analytics engine unavailable", "warn");
+      } else {
+        showToast("Compared " + (res.ckpt_a || "A") + " vs " + (res.ckpt_b || "B"), "success");
+      }
+    } catch (err) {
+      if (badge) {
+        badge.textContent = "Error";
+        badge.className = "badge badge-rose";
+      }
+      showToast("Comparison failed: " + err.message, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2066,6 +2407,8 @@
     switchTab,
     showToast,
     apiFetch,
+    updateLearnerHealthUi,
+    renderCheckpointDiffResult,
     setLaunchRecipe(kind, recipePath) {
       const targetId = kind === "state" ? "cfg-state-recipe" : "cfg-reward-recipe";
       const el = $(targetId);
