@@ -31,7 +31,7 @@ from ..rlbot_export import export_rlbot
 from ..sim import PAD_POSITIONS, Mutators, Sim
 from .live_bridge import LiveBridge, normalize_metrics_record, read_live_frame, state_to_arena_frame
 
-VERSION = "3.0.0"
+VERSION = "3.2.0"
 MODES = ["soccar", "heatseeker", "hoops", "snowday", "dropshot", "rumble"]
 ALL_MODES = [*MODES, "custom"]
 STARTER_PRESETS = ("fast", "balanced", "long")

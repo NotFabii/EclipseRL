@@ -15,7 +15,8 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from eclipse_rl import (  # noqa: E402
-    Env, ExtObs, OpponentPool, PPO, PPOConfig, Starts, TrainLog, find_sims, init_distributed, make_mode_preset,
+    CurriculumScheduler, Env, ExtObs, OpponentPool, PPO, PPOConfig, Starts, TrainLog,
+    find_sims, init_distributed, make_default_curriculum, make_mode_preset,
 )
 from eclipse_rl.ui.live_bridge import LiveBridge, state_to_arena_frame  # noqa: E402
 from eclipse_rl.ui.studio import (  # noqa: E402
@@ -83,6 +84,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="path to a Reward Studio JSON recipe file")
     ap.add_argument("--state-recipe", default=None,
                     help="path to a State Setter Studio JSON recipe file")
+    ap.add_argument("--auto-tuner", action="store_true",
+                    help="enable KL-targeted AutoTuner (adaptive LR, explained-variance & plateau hooks)")
+    ap.add_argument("--kl-target", type=float, default=0.015,
+                    help="target approx_kl for --auto-tuner")
+    ap.add_argument("--critic-type", default="scalar", choices=["scalar", "hl_gauss"],
+                    help="critic value head: standard scalar MSE or HL-Gauss categorical distribution")
+    ap.add_argument("--symlog-targets", action="store_true",
+                    help="apply DreamerV3 symlog compression to critic value targets")
+    ap.add_argument("--popart", action="store_true",
+                    help="enable PopArt adaptive value normalization")
+    ap.add_argument("--critic-lr", type=float, default=None,
+                    help="decoupled critic learning rate (default: share policy lr)")
+    ap.add_argument("--critic-epochs", type=int, default=0,
+                    help="extra critic-only update epochs per iteration")
+    ap.add_argument("--policy-loss", default="ppo", choices=["ppo", "dual_clip", "spo"],
+                    help="policy loss objective: ppo, dual_clip, or spo")
+    ap.add_argument("--adv-clip", type=float, default=0.0,
+                    help="clamp normalized advantages to [-adv_clip, adv_clip] (0 = off)")
+    ap.add_argument("--curriculum", default=None,
+                    help="automated curriculum: 'default' for built-in 3-stage RL curriculum, or path to curriculum JSON")
     ap.add_argument("--tensorboard", action="store_true", help="also log for TensorBoard (pip install tensorboard)")
     ap.add_argument("--live-bridge", action="store_true",
                     help="emit live metrics/arena snapshots and poll live_tune.json for the EclipseRL Control Panel")
@@ -104,6 +125,15 @@ def load_studio_recipes(
     return reward_recipe, starts
 
 
+def load_curriculum(spec: str | None) -> CurriculumScheduler | None:
+    """Load an automated ``CurriculumScheduler`` from ``'default'`` or a JSON file path."""
+    if not spec:
+        return None
+    if spec.strip().lower() == "default":
+        return make_default_curriculum()
+    return CurriculumScheduler.from_json(spec)
+
+
 def main():
     ap = build_arg_parser()
     args = ap.parse_args()
@@ -115,8 +145,11 @@ def main():
         reward_recipe, starts = load_studio_recipes(
             args.reward_recipe, args.state_recipe, args.starts,
         )
+        curriculum = load_curriculum(args.curriculum)
     except (OSError, ValueError) as e:
         ap.error(str(e))
+    if curriculum is not None and starts is None:
+        starts = curriculum.build_starts()
 
     dist = init_distributed()
     torch.manual_seed(args.seed)
@@ -129,7 +162,12 @@ def main():
                     mask_actions=args.mask_actions, play_ahead=args.play_ahead, fp8=args.fp8,
                     lr_end=args.lr_end, ent_coef_end=args.ent_end,
                     schedule_steps=args.schedule_steps, ema_decay=args.ema,
-                    bc_anchor_path=args.bc_anchor, bc_kl_coef=args.bc_kl_coef)
+                    bc_anchor_path=args.bc_anchor, bc_kl_coef=args.bc_kl_coef,
+                    auto_tuner=args.auto_tuner, kl_target=args.kl_target,
+                    critic_type=args.critic_type, symlog_targets=args.symlog_targets,
+                    use_popart=args.popart, critic_lr=args.critic_lr,
+                    critic_epochs=args.critic_epochs, policy_loss=args.policy_loss,
+                    adv_clip=args.adv_clip)
 
     def make_envs(n_sims):
         built = []
@@ -172,6 +210,9 @@ def main():
     else:
         sims = int(args.sims)
     envs = make_envs(sims)
+    if curriculum is not None:
+        for e in envs:
+            curriculum.apply_to_reward(e.reward_fn)
     pool = OpponentPool(args.old_opponents, seed=args.seed, pfsp=args.pfsp) if args.old_opponents > 0 else None
     ppo = PPO(envs, cfg, dist=dist, opponents=pool)
     if args.resume:
@@ -227,14 +268,23 @@ def main():
                             elif hasattr(rf, f"w_{k}"):
                                 setattr(rf, f"w_{k}", fv)
             info = ppo.train_iteration()
+            if curriculum is not None:
+                cur_state = curriculum.step(info)
+                for e in envs:
+                    curriculum.apply_to_reward(e.reward_fn, cur_state["reward_weights"])
+                info["curriculum_stage"] = cur_state["stage_index"]
             if dist.is_main:
-                log.write(ppo.iteration, info)
+                log_info = dict(info)
+                tuner_events = log_info.get("tuner_events") or getattr(ppo, "_last_tuner_events", None)
+                if tuner_events:
+                    log_info["tuner_events"] = tuner_events
+                log.write(ppo.iteration, log_info)
                 if bridge is not None:
                     bridge.emit_metrics(info["steps"], {
-                        **info,
                         "iteration": ppo.iteration,
                         "lr": float(ppo.cfg.lr),
                         "ent_coef": float(ppo.cfg.ent_coef),
+                        **log_info,
                     })
                     bridge.emit_arena_from_state(envs[0].sim.view(), mode=args.mode, score=(0, 0), arena_idx=0)
                     _publish_live_frame(envs[0])

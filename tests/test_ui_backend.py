@@ -219,7 +219,7 @@ def test_health_endpoint(ui_server):
     status, _, data = _http_json(f"{ui_server.url}/api/health")
     assert status == 200
     assert data["ok"] is True
-    assert data["version"] == VERSION == "3.0.0"
+    assert data["version"] == VERSION == "3.2.0"
     assert data["modes"] == MODES
     assert data["default_meshes"] == "C:/fake/meshes"
     gpu = data["gpu"]

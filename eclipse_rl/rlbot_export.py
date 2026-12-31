@@ -432,10 +432,13 @@ def export_rlbot(
     frame_stack: int | None = None,
     mode: str | None = None,
     max_team_size: int | None = None,
+    backend: str = "numpy",
+    opset: int = 17,
 ) -> str:
     """Writes a folder that RLBot v5 can load as a bot. Needs numpy and rlbot, with ZERO PyTorch dependency.
 
     Supports:
+    - Backends: ``"numpy"`` (default pure-NumPy runtime) or ``"onnx"`` (ONNX Runtime via ``export_rlbot_onnx``)
     - Models: ActorCritic (MLP, Residual SwiGLU, RMSNorm/LayerNorm, EntityAttentionEncoder) and GRUActorCritic
     - Observations: DefaultObs, ExtObs, FrameStackObs, and ModeObs (soccar/hoops/heatseeker/snowday/dropshot/rumble)
     - Action parsers: LookupTableAction, MultiDiscreteAction, ContinuousAction, and RumbleAction (with use_item)
@@ -444,6 +447,28 @@ def export_rlbot(
     tick_skip has to be the one used in training.
     deterministic: always take the best/mean action instead of sampling.
     """
+    backend_norm = str(backend).strip().lower()
+    if backend_norm == "onnx":
+        from .onnx_export import export_rlbot_onnx
+
+        return export_rlbot_onnx(
+            checkpoint=checkpoint,
+            folder=folder,
+            name=name,
+            tick_skip=tick_skip,
+            deterministic=deterministic,
+            python=python,
+            use_ema=use_ema,
+            obs_builder=obs_builder,
+            action_parser=action_parser,
+            frame_stack=frame_stack,
+            mode=mode,
+            max_team_size=max_team_size,
+            opset=opset,
+        )
+    if backend_norm != "numpy":
+        raise ValueError(f"Unsupported export backend {backend!r}; expected 'numpy' or 'onnx'")
+
     import numpy as np
 
     ck = torch.load(checkpoint, map_location="cpu", weights_only=True)

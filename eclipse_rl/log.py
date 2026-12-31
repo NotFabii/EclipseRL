@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 
 
@@ -49,7 +50,14 @@ class TrainLog:
     def write(self, iteration: int, info: dict):
         """info: result of train_iteration()."""
         row = {"iteration": iteration, **info}
-        row = {k: float(f"{v:.6g}") if isinstance(v, float) else v for k, v in row.items()}
+        row = {
+            k: (
+                float(f"{v:.6g}")
+                if isinstance(v, float)
+                else (json.dumps(v, separators=(",", ":"), ensure_ascii=False) if isinstance(v, (list, dict)) else v)
+            )
+            for k, v in row.items()
+        }
         if self.file is None or any(k not in self.columns for k in row):
             old = self.columns or [c for r in self.rows[:1] for c in r if c]
             self._rewrite(old + [k for k in row if k not in old])
@@ -57,7 +65,7 @@ class TrainLog:
         self.file.flush()
         if self.tb:
             for k, v in row.items():
-                if k != "iteration":
+                if k != "iteration" and isinstance(v, (int, float)) and not isinstance(v, bool):
                     self.tb.add_scalar(k, v, iteration)
 
     def close(self):

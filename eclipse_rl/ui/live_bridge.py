@@ -191,8 +191,33 @@ def normalize_metrics_record(step: int | None, info: dict[str, Any]) -> dict[str
             pass
     if "lr" in info:
         rec["lr"] = _f("lr")
+    if "critic_lr" in info:
+        rec["critic_lr"] = _f("critic_lr")
     if "ent_coef" in info:
         rec["ent_coef"] = _f("ent_coef")
+    for v32_key in (
+        "signal_share_pct",
+        "grad_snr",
+        "b_crit",
+        "b_simple",
+        "weight_norm",
+        "dormant_frac",
+        "dormant_neurons_pct",
+    ):
+        if v32_key in info and info[v32_key] is not None and info[v32_key] != "":
+            rec[v32_key] = _f(v32_key)
+    if "b_crit" not in rec and "b_simple" in rec:
+        rec["b_crit"] = rec["b_simple"]
+    if "curriculum_stage" in info and info["curriculum_stage"] is not None:
+        try:
+            rec["curriculum_stage"] = int(info["curriculum_stage"])
+        except (TypeError, ValueError):
+            pass
+    for ev_key in ("tuner_events", "auto_tuner_events"):
+        ev = info.get(ev_key)
+        if isinstance(ev, list):
+            rec["tuner_events"] = _sanitize_number(ev[-20:])
+            break
     return rec
 
 

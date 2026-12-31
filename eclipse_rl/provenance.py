@@ -18,7 +18,7 @@ def checkpoint_provenance(stage: str = "ppo", version: str | None = None) -> dic
             from eclipse_rl import __version__ as pkg_version
             version = str(pkg_version)
         except Exception:
-            version = "3.1.0"
+            version = "3.2.0"
     return {
         "framework": PROVENANCE_FRAMEWORK,
         "version": str(version),

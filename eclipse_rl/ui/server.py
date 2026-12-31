@@ -1,6 +1,7 @@
 """EclipseRL v3.2 Web Control Panel HTTP + SSE server (Python stdlib only)."""
 from __future__ import annotations
 
+import importlib
 import inspect
 import json
 import math
@@ -266,7 +267,7 @@ class ControlPanelApp:
 
         compare_fn = None
         try:
-            from .. import analytics as _analytics_mod
+            _analytics_mod = importlib.import_module("eclipse_rl.analytics")
             compare_fn = getattr(_analytics_mod, "compare_checkpoints", None)
         except Exception:
             compare_fn = None

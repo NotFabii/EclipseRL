@@ -1348,6 +1348,7 @@ class PPO:
             out["weight_norm"] = compute_model_health(self.net)["weight_norm"]
         if self.bc_anchor is not None:
             out["bc_kl"] = float(self.dist.mean_(self._bc_kl_loss / max(n_mb, 1)).item())
+        self._last_tuner_events: list[dict] = []
         if self.auto_tuner is not None:
             out["explained_variance"] = float(self._ev.item())
             tuner_res = self.auto_tuner.step(out)
@@ -1355,6 +1356,7 @@ class PPO:
             self._pending_extra_critic_epochs = int(tuner_res["extra_critic_epochs"])
             out["lr"] = float(tuner_res["lr"])
             out["critic_lr"] = float(tuner_res["critic_lr"])
+            self._last_tuner_events = list(tuner_res.get("events") or [])
         return out
 
     def update(self, slot: int = 0) -> dict:

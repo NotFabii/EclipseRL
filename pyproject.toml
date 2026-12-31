@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eclipse-rl"
-version = "3.1.0"
+version = "3.2.0"
 description = "GPU-native Rocket League simulator (all 6 modes), fused CUDA training kernels, and live 3D web control panel"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,6 +20,7 @@ eclipse-ui = "eclipse_rl.ui.__main__:main"
 render = ["pillow>=10"]
 parity = ["numpy", "pandas"]
 rlbot = ["numpy"]
+onnx = ["onnx", "onnxruntime"]
 tensorboard = ["tensorboard"]
 test = ["pytest", "numpy"]
 
@@ -31,4 +32,4 @@ packages = ["eclipse_rl", "eclipse_rl.ui"]
 
 [tool.setuptools.package-data]
 eclipse_rl = ["lib/*.dll", "lib/*.so", "rlbot_template/*"]
-"eclipse_rl.ui" = ["static/*"]
+"eclipse_rl.ui" = ["static/*", "static/gamer/*"]
