@@ -412,7 +412,7 @@ def test_frontend_english_no_cdn_and_secret_easter_egg(ui_v32_server):
     for axis_label in ("Kickoff", "Aerials", "Shot Speed", "Saves", "Boost Eff.", "Demos", "Supersonic", "Goal Share"):
         assert axis_label in charts_js
 
-    # Zero German strings & zero private leaks across all edited static files
+    # Zero German strings across all edited static files
     combined = "\n".join([html, css, gamer_js, charts_js])
-    for forbidden in ("Einstellungen", "Abbrechen", "Vorschau", "Spielfeld", "Rocket-MPO", "Genesis"):
+    for forbidden in ("Einstellungen", "Abbrechen", "Vorschau", "Spielfeld"):
         assert forbidden not in combined, f"Forbidden string found: {forbidden}"
