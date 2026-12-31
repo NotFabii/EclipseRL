@@ -3397,41 +3397,68 @@ code, pre, .mono, .mono-stat, .num-input, .kpi-value, .est-stat-val, .hud-score,
 }
 
 @keyframes nyanBob {
-  0%, 100% { transform: translateY(-2px); }
-  50% { transform: translateY(2px); }
+  0%, 49% { transform: translateY(-2px); }
+  50%, 100% { transform: translateY(2px); }
+}
+
+@keyframes nyanWaveScroll {
+  0% { background-position: 0px 0px; }
+  100% { background-position: -48px 0px; }
+}
+
+@keyframes nyanStarDrift {
+  0% { transform: translateX(0px) scale(0.8); opacity: 0.25; }
+  50% { transform: translateX(-22px) scale(1.2); opacity: 1; }
+  100% { transform: translateX(-44px) scale(0.75); opacity: 0.15; }
 }
 
 @keyframes hitmarkerSpin {
   0%, 100% { transform: scale(1) rotate(0deg); opacity: 0.92; }
-  50% { transform: scale(1.1) rotate(12deg); opacity: 1; }
+  50% { transform: scale(1.12) rotate(14deg); opacity: 1; }
 }
 
 @keyframes dogePulse {
   0%, 100% { transform: scale(1) rotate(-3deg); }
-  50% { transform: scale(1.08) rotate(2deg); }
+  50% { transform: scale(1.1) rotate(3deg); }
+}
+
+@keyframes neonPulseGlow {
+  0%, 100% { filter: drop-shadow(0 0 8px rgba(0, 245, 255, 0.85)) drop-shadow(0 0 18px rgba(255, 0, 170, 0.65)); }
+  50% { filter: drop-shadow(0 0 14px rgba(57, 255, 20, 0.9)) drop-shadow(0 0 26px rgba(0, 245, 255, 0.8)); }
+}
+
+/* Animated Synthwave Wallpaper Canvas */
+.gamer-synthwave-bg {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 1;
 }
 
 /* Exit Pill */
 .gamer-exit-pill {
-  background: linear-gradient(90deg, #ec4899, #8b5cf6, #06b6d4);
-  background-size: 200% 200%;
-  animation: rgbHueFlow 3.5s ease infinite;
+  background: linear-gradient(90deg, #ff0099, #9d00ff, #00f5ff, #39ff14, #ff0099);
+  background-size: 300% 300%;
+  animation: rgbHueFlow 2.6s linear infinite;
   color: #ffffff;
-  border: 1px solid rgba(255, 255, 255, 0.45);
-  box-shadow: 0 0 14px rgba(236, 72, 153, 0.55);
-  font-weight: 700;
+  border: 2px solid rgba(255, 255, 255, 0.72);
+  box-shadow: 0 0 18px rgba(255, 0, 153, 0.75), 0 0 28px rgba(0, 245, 255, 0.45);
+  font-weight: 800;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
 }
 
 .gamer-exit-pill:hover {
-  filter: brightness(1.14);
+  filter: brightness(1.18);
 }
 
-/* Topbar Nyan Cat Slot */
+/* Topbar Nyan Cat Slot — Seamless Animated Stepped Pixel Rainbow + Cat */
 .gamer-nyan-slot {
   flex: 1;
-  min-width: 150px;
-  max-width: 390px;
-  height: 44px;
+  min-width: 170px;
+  max-width: 420px;
+  height: 46px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3446,57 +3473,63 @@ code, pre, .mono, .mono-stat, .num-input, .kpi-value, .est-stat-val, .hud-score,
   height: 100%;
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-end;
+  padding-right: 12px;
 }
 
-.gamer-rainbow-beam {
+.gamer-nyan-wave-wrap {
   position: absolute;
   left: 0;
-  right: 92px;
-  height: 22px;
-  border-radius: 3px;
-  background: linear-gradient(
-    180deg,
-    #ff1e56 0% 16.6%,
-    #ff9a00 16.6% 33.3%,
-    #fff600 33.3% 50%,
-    #39ff14 50% 66.6%,
-    #00d4ff 66.6% 83.3%,
-    #9d4edd 83.3% 100%
-  );
-  box-shadow: 0 0 14px rgba(0, 212, 255, 0.55), 0 0 24px rgba(255, 30, 86, 0.4);
-  opacity: 0.92;
+  right: 52px;
+  top: 50%;
+  height: 30px;
+  transform: translateY(-50%);
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 100%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 100%);
+  filter: drop-shadow(0 0 10px rgba(0, 245, 255, 0.75)) drop-shadow(0 0 18px rgba(255, 0, 153, 0.6));
+}
+
+.gamer-nyan-wave-scroll {
+  width: 100%;
+  height: 100%;
+  /* Authentic 2-step pixel Nyan rainbow wave (48px period: 24px up, 24px down) scrolling seamlessly into the cat! */
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='30' shape-rendering='crispEdges'%3E%3Crect x='0' y='0' width='24' height='4.5' fill='%23ff003c'/%3E%3Crect x='0' y='4.5' width='24' height='4.5' fill='%23ff9900'/%3E%3Crect x='0' y='9' width='24' height='4.5' fill='%23ffee00'/%3E%3Crect x='0' y='13.5' width='24' height='4.5' fill='%2333ff00'/%3E%3Crect x='0' y='18' width='24' height='4.5' fill='%2300b7ff'/%3E%3Crect x='0' y='22.5' width='24' height='4.5' fill='%238c2eff'/%3E%3Crect x='24' y='3' width='24' height='4.5' fill='%23ff003c'/%3E%3Crect x='24' y='7.5' width='24' height='4.5' fill='%23ff9900'/%3E%3Crect x='24' y='12' width='24' height='4.5' fill='%23ffee00'/%3E%3Crect x='24' y='16.5' width='24' height='4.5' fill='%2333ff00'/%3E%3Crect x='24' y='21' width='24' height='4.5' fill='%2300b7ff'/%3E%3Crect x='24' y='25.5' width='24' height='4.5' fill='%238c2eff'/%3E%3C/svg%3E");
+  background-repeat: repeat-x;
+  background-size: 48px 30px;
+  image-rendering: pixelated;
+  animation: nyanWaveScroll 0.42s linear infinite;
 }
 
 .gamer-nyan-img {
   position: relative;
-  height: 42px;
+  height: 36px;
   width: auto;
-  margin-left: auto;
-  margin-right: 12px;
   z-index: 2;
-  image-rendering: auto;
-  filter: drop-shadow(0 0 10px rgba(255, 105, 180, 0.85));
-  animation: nyanBob 0.75s ease-in-out infinite;
+  image-rendering: pixelated;
+  filter: drop-shadow(0 0 10px rgba(255, 80, 190, 0.95)) drop-shadow(0 0 16px rgba(0, 245, 255, 0.65));
+  animation: nyanBob 0.42s steps(2, end) infinite;
 }
 
 .gamer-spark {
   position: absolute;
   color: #ffffff;
   font-size: 13px;
-  text-shadow: 0 0 8px #38bdf8, 0 0 14px #f472b6;
-  animation: pulseDot 1.3s ease-in-out infinite;
+  text-shadow: 0 0 8px #00f5ff, 0 0 16px #ff2bd6;
+  animation: nyanStarDrift 1.4s linear infinite;
+  z-index: 3;
 }
 
-.gamer-spark.s1 { top: 2px; left: 8%; animation-delay: 0s; }
-.gamer-spark.s2 { bottom: 2px; right: 4px; animation-delay: 0.4s; }
-.gamer-spark.s3 { top: 4px; right: 118px; animation-delay: 0.8s; }
+.gamer-spark.s1 { top: 2px; left: 26%; animation-delay: 0s; }
+.gamer-spark.s2 { bottom: 2px; left: 56%; animation-delay: 0.45s; }
+.gamer-spark.s3 { top: 3px; right: 64px; animation-delay: 0.9s; }
+.gamer-spark.s4 { bottom: 3px; left: 78%; animation-delay: 1.15s; }
 
-/* Active Gamer Mode Body Backdrop & Neon Shell */
+/* Active Gamer Mode Body Backdrop & HYPER-RGB Neon Shell */
 body.rgb-gamer-mode {
-  background-color: #060312;
+  background-color: #050214;
   background-image:
-    radial-gradient(ellipse at 50% 10%, rgba(168, 85, 247, 0.2), transparent 60%),
+    radial-gradient(ellipse at 50% 10%, rgba(255, 0, 170, 0.28), transparent 58%),
     url("gamer/bg_gamer.webp");
   background-size: cover;
   background-position: center bottom;
@@ -3512,73 +3545,173 @@ body.rgb-gamer-mode .app-shell {
 body.rgb-gamer-mode .workspace {
   position: relative;
   z-index: 10;
-  padding-left: 68px;
-  padding-right: 68px;
+  padding-left: 72px;
+  padding-right: 72px;
 }
 
 body.rgb-gamer-mode .topbar {
-  background: rgba(8, 6, 24, 0.88);
-  border-bottom: 2px solid transparent;
-  border-image: linear-gradient(90deg, #ff0080, #ffae00, #39ff14, #00e5ff, #8b5cf6, #ff0080) 1;
-  box-shadow: 0 4px 26px rgba(168, 85, 247, 0.35);
+  background: linear-gradient(90deg, rgba(16, 4, 42, 0.88), rgba(28, 6, 56, 0.86), rgba(6, 20, 48, 0.88));
+  backdrop-filter: blur(8px);
+  border-bottom: 3px solid transparent;
+  border-image: linear-gradient(90deg, #ff0080, #ffae00, #39ff14, #00f5ff, #a855f7, #ff0080) 1;
+  box-shadow: 0 4px 32px rgba(255, 0, 170, 0.45), 0 0 44px rgba(0, 245, 255, 0.25);
 }
 
 body.rgb-gamer-mode .tabbar {
-  background: rgba(9, 7, 26, 0.84);
+  background: linear-gradient(90deg, rgba(14, 6, 38, 0.82), rgba(24, 8, 52, 0.82), rgba(8, 18, 44, 0.82));
   backdrop-filter: blur(8px);
-  border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+  border-bottom: 2px solid rgba(0, 245, 255, 0.55);
+  box-shadow: 0 4px 20px rgba(0, 245, 255, 0.22);
+}
+
+body.rgb-gamer-mode .tab-btn:hover {
+  color: #ffffff;
+  text-shadow: 0 0 10px #ff2bd6;
 }
 
 body.rgb-gamer-mode .tab-btn.active {
   color: #ffffff;
-  background: linear-gradient(135deg, rgba(14, 165, 233, 0.35), rgba(168, 85, 247, 0.35));
-  border-bottom-color: #00f5ff;
-  text-shadow: 0 0 10px rgba(0, 245, 255, 0.85);
+  background: linear-gradient(135deg, rgba(0, 245, 255, 0.4), rgba(255, 0, 170, 0.45));
+  border-bottom: 3px solid #39ff14;
+  text-shadow: 0 0 12px #00f5ff, 0 0 22px #ff2bd6;
+  box-shadow: inset 0 0 18px rgba(0, 245, 255, 0.35), 0 0 18px rgba(255, 0, 170, 0.4);
 }
 
-/* Animated Rotating Rainbow RGB Borders on Cards with Crisp Translucent Dark Interiors */
+/* HYPER-VIVID Animated Rotating 3px Rainbow RGB Borders + Multi-Neon Halos */
 body.rgb-gamer-mode .card,
 body.rgb-gamer-mode .kpi-card,
 body.rgb-gamer-mode .run-banner,
-body.rgb-gamer-mode .gpu-pill {
+body.rgb-gamer-mode .gpu-pill,
+body.rgb-gamer-mode .studio-panel,
+body.rgb-gamer-mode .studio-subbar {
   background:
-    linear-gradient(rgba(8, 11, 24, 0.90), rgba(10, 14, 30, 0.90)) padding-box,
+    linear-gradient(145deg, rgba(9, 7, 28, 0.82), rgba(14, 9, 38, 0.80)) padding-box,
     conic-gradient(
       from var(--rgb-angle),
-      #ff007f,
-      #ff9900,
+      #ff0080,
+      #ff6a00,
       #ffe600,
       #39ff14,
-      #00e5ff,
+      #00f5ff,
       #7c3aed,
-      #ff007f
+      #ff00d4,
+      #ff0080
     ) border-box;
-  border: 2px solid transparent;
-  animation: rgbBorderSpin 4.5s linear infinite;
+  border: 2.5px solid transparent;
+  backdrop-filter: blur(7px);
+  animation: rgbBorderSpin 2.8s linear infinite;
   box-shadow:
-    0 0 18px rgba(139, 92, 246, 0.28),
-    0 0 28px rgba(0, 229, 255, 0.16),
-    inset 0 0 20px rgba(15, 23, 42, 0.65);
+    0 0 22px rgba(255, 0, 170, 0.38),
+    0 0 36px rgba(0, 245, 255, 0.26),
+    inset 0 0 24px rgba(124, 58, 237, 0.22);
 }
 
-body.rgb-gamer-mode .card-title {
-  color: #f8fafc;
-  text-shadow: 0 0 10px rgba(56, 189, 248, 0.55);
+body.rgb-gamer-mode .card-title,
+body.rgb-gamer-mode .studio-col-title,
+body.rgb-gamer-mode .panel-title {
+  background: linear-gradient(90deg, #ff2bd6, #ffae00, #39ff14, #00f5ff, #c084fc, #ff2bd6);
+  background-size: 240% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  animation: rgbHueFlow 3.2s linear infinite;
+  filter: drop-shadow(0 0 8px rgba(0, 245, 255, 0.55));
+}
+
+body.rgb-gamer-mode .kpi-value,
+body.rgb-gamer-mode .health-metric-val {
+  color: #ffffff;
+  text-shadow: 0 0 12px rgba(0, 245, 255, 0.8), 0 0 22px rgba(255, 0, 170, 0.45);
 }
 
 body.rgb-gamer-mode .studio-comp-card,
 body.rgb-gamer-mode .studio-preset-card,
 body.rgb-gamer-mode .health-metric-tile,
-body.rgb-gamer-mode .diff-badge-tile {
-  background: rgba(8, 12, 26, 0.92);
-  border-color: rgba(0, 229, 255, 0.35);
+body.rgb-gamer-mode .diff-badge-tile,
+body.rgb-gamer-mode .studio-palette-box,
+body.rgb-gamer-mode .studio-health-tile {
+  background: rgba(11, 8, 34, 0.84);
+  border: 1.5px solid rgba(0, 245, 255, 0.65);
+  box-shadow: 0 0 14px rgba(0, 245, 255, 0.22), inset 0 0 14px rgba(255, 0, 170, 0.12);
 }
 
-body.rgb-gamer-mode .btn-primary {
-  background: linear-gradient(90deg, #06b6d4, #8b5cf6, #ec4899);
-  background-size: 200% 200%;
-  animation: rgbHueFlow 4s ease infinite;
-  box-shadow: 0 0 16px rgba(236, 72, 153, 0.45);
+body.rgb-gamer-mode .studio-preset-card:hover,
+body.rgb-gamer-mode .studio-comp-card:hover {
+  border-color: #ff2bd6;
+  box-shadow: 0 0 18px rgba(255, 43, 214, 0.5), 0 0 26px rgba(0, 245, 255, 0.28);
+}
+
+/* Vibrant Neon Buttons, Chips & Rainbow Sliders */
+body.rgb-gamer-mode .btn-primary,
+body.rgb-gamer-mode .studio-preset-actions .chip-btn.primary {
+  background: linear-gradient(90deg, #39ff14, #00f5ff, #ff00cc, #39ff14);
+  background-size: 260% 260%;
+  animation: rgbHueFlow 3.2s linear infinite;
+  color: #060312;
+  font-weight: 800;
+  border: 1.5px solid rgba(255, 255, 255, 0.75);
+  box-shadow: 0 0 18px rgba(57, 255, 20, 0.6), 0 0 24px rgba(0, 245, 255, 0.4);
+  text-shadow: none;
+}
+
+body.rgb-gamer-mode .btn-secondary,
+body.rgb-gamer-mode .btn-ghost,
+body.rgb-gamer-mode .chip-btn {
+  border-color: rgba(0, 245, 255, 0.55);
+  background: rgba(18, 12, 48, 0.86);
+  color: #f8fafc;
+  box-shadow: 0 0 10px rgba(168, 85, 247, 0.28);
+}
+
+body.rgb-gamer-mode .btn-secondary:hover,
+body.rgb-gamer-mode .btn-ghost:hover,
+body.rgb-gamer-mode .chip-btn:hover {
+  border-color: #ff2bd6;
+  background: rgba(255, 0, 170, 0.26);
+  box-shadow: 0 0 16px rgba(255, 43, 214, 0.65);
+}
+
+body.rgb-gamer-mode .studio-add-chip {
+  background: rgba(12, 16, 46, 0.88);
+  border: 1.5px solid rgba(57, 255, 20, 0.62);
+  color: #e0f2fe;
+  box-shadow: 0 0 10px rgba(57, 255, 20, 0.22);
+}
+
+body.rgb-gamer-mode .studio-add-chip:hover {
+  border-color: #00f5ff;
+  background: rgba(0, 245, 255, 0.26);
+  box-shadow: 0 0 16px rgba(0, 245, 255, 0.65);
+}
+
+body.rgb-gamer-mode .badge,
+body.rgb-gamer-mode .pill,
+body.rgb-gamer-mode .studio-pct-badge {
+  border: 1.5px solid rgba(0, 245, 255, 0.7);
+  box-shadow: 0 0 10px rgba(0, 245, 255, 0.35);
+}
+
+body.rgb-gamer-mode input[type="range"] {
+  accent-color: #ff2bd6;
+  filter: drop-shadow(0 0 6px rgba(0, 245, 255, 0.7));
+}
+
+body.rgb-gamer-mode .kpi-bar-fill,
+body.rgb-gamer-mode .progress-fill,
+body.rgb-gamer-mode .health-bar-fill {
+  background: linear-gradient(90deg, #ff0080, #ffe600, #39ff14, #00f5ff, #a855f7);
+  background-size: 200% 100%;
+  animation: rgbHueFlow 2.5s linear infinite;
+  box-shadow: 0 0 12px rgba(0, 245, 255, 0.8);
+}
+
+body.rgb-gamer-mode .studio-canvas-wrap,
+body.rgb-gamer-mode .arena-stage,
+body.rgb-gamer-mode .radar-stage-col {
+  border: 2px solid rgba(0, 245, 255, 0.75);
+  box-shadow: 0 0 22px rgba(0, 245, 255, 0.38), inset 0 0 24px rgba(255, 0, 170, 0.2);
 }
 
 /* Edge Floating Stickers Layer (pointer-events: none — NEVER blocks buttons or sliders!) */
@@ -3599,9 +3732,9 @@ body.rgb-gamer-mode .btn-primary {
 .gamer-mlg-badge {
   top: 122px;
   left: 8px;
-  width: 78px;
+  width: 82px;
   transform: rotate(-10deg);
-  filter: drop-shadow(0 0 12px rgba(59, 130, 246, 0.8)) drop-shadow(0 0 16px rgba(239, 68, 68, 0.6));
+  filter: drop-shadow(0 0 14px rgba(0, 245, 255, 0.9)) drop-shadow(0 0 20px rgba(255, 0, 128, 0.75));
 }
 
 .gamer-mlg-svg {
@@ -3613,44 +3746,44 @@ body.rgb-gamer-mode .btn-primary {
 .gamer-shades-left {
   top: 215px;
   left: 6px;
-  width: 82px;
+  width: 84px;
   transform: rotate(-14deg);
-  filter: drop-shadow(0 0 8px rgba(0, 229, 255, 0.85));
+  filter: drop-shadow(0 0 12px rgba(0, 245, 255, 0.95));
 }
 
 .gamer-dew-left {
   bottom: 138px;
   left: 4px;
-  height: 118px;
+  height: 124px;
   width: auto;
-  filter: drop-shadow(0 0 14px rgba(57, 255, 20, 0.78));
+  filter: drop-shadow(0 0 18px rgba(57, 255, 20, 0.92));
   animation: gamerFloatSlow 4.2s ease-in-out infinite;
 }
 
 .gamer-flame-left {
   bottom: 14px;
   left: 10px;
-  height: 78px;
+  height: 82px;
   width: auto;
-  animation: gamerFlameFlicker 1.9s ease-in-out infinite;
+  animation: gamerFlameFlicker 1.7s ease-in-out infinite;
 }
 
 .gamer-chip-right {
   top: 138px;
   right: 8px;
-  height: 78px;
+  height: 82px;
   width: auto;
-  filter: drop-shadow(0 0 14px rgba(251, 146, 60, 0.85));
+  filter: drop-shadow(0 0 18px rgba(255, 145, 0, 0.95));
   animation: gamerFloatRight 4.6s ease-in-out infinite;
 }
 
 .gamer-hitmarker-right {
   top: 248px;
   right: 12px;
-  width: 60px;
-  height: 60px;
-  filter: drop-shadow(0 0 12px rgba(57, 255, 20, 0.9));
-  animation: hitmarkerSpin 3.4s ease-in-out infinite;
+  width: 64px;
+  height: 64px;
+  filter: drop-shadow(0 0 16px rgba(57, 255, 20, 0.95));
+  animation: hitmarkerSpin 2.8s ease-in-out infinite;
 }
 
 .gamer-hitmarker-svg {
@@ -3662,44 +3795,44 @@ body.rgb-gamer-mode .btn-primary {
 .gamer-shades-right {
   top: 332px;
   right: 6px;
-  width: 80px;
+  width: 84px;
   transform: rotate(12deg);
-  filter: drop-shadow(0 0 8px rgba(236, 72, 153, 0.85));
+  filter: drop-shadow(0 0 12px rgba(255, 43, 214, 0.95));
 }
 
 .gamer-flame-right {
   top: 398px;
   right: 12px;
-  height: 70px;
+  height: 74px;
   width: auto;
-  animation: gamerFlameFlicker 2.1s ease-in-out infinite 0.5s;
+  animation: gamerFlameFlicker 1.9s ease-in-out infinite 0.5s;
 }
 
-/* Bottom-Right RGB Doge + Vibrant Comic-Sans Callouts */
+/* Bottom-Right RGB Doge + Vibrant Non-Overlapping Comic-Sans Callouts */
 .gamer-doge-corner {
   position: fixed;
-  right: 2px;
+  right: 4px;
   bottom: 0;
-  width: 220px;
-  height: 196px;
+  width: 265px;
+  height: 225px;
   pointer-events: none;
   z-index: 35;
 }
 
 .gamer-doge-img {
   position: absolute;
-  right: 4px;
+  right: 2px;
   bottom: 0;
-  height: 176px;
+  height: 196px;
   width: auto;
-  filter: drop-shadow(0 0 18px rgba(168, 85, 247, 0.7)) drop-shadow(0 0 28px rgba(0, 229, 255, 0.45));
+  filter: drop-shadow(0 0 22px rgba(255, 0, 170, 0.85)) drop-shadow(0 0 34px rgba(0, 245, 255, 0.65));
 }
 
 .doge-callout {
   position: absolute;
   font-family: "Comic Sans MS", "Chalkboard SE", "Marker Felt", cursive, sans-serif;
   font-weight: 900;
-  font-size: 16px;
+  font-size: 17px;
   letter-spacing: 0.02em;
   white-space: nowrap;
   text-shadow:
@@ -3707,40 +3840,43 @@ body.rgb-gamer-mode .btn-primary {
     2px -2px 0 #050816,
     -2px 2px 0 #050816,
     2px 2px 0 #050816,
-    0 0 12px currentColor;
+    0 0 14px currentColor;
   z-index: 36;
 }
 
 .doge-c1 {
-  top: 22px;
-  left: -4px;
+  top: 28px;
+  left: 16px;
   color: #fde047;
-  font-size: 19px;
+  font-size: 21px;
   transform: rotate(-12deg);
 }
 
 .doge-c2 {
-  top: 62px;
-  left: -34px;
-  color: #ff2e93;
+  top: 76px;
+  left: -18px;
+  color: #ff2bd6;
+  font-size: 18px;
   transform: rotate(-8deg);
 }
 
 .doge-c3 {
-  top: 4px;
-  right: 12px;
+  top: 2px;
+  right: 10px;
   color: #39ff14;
-  transform: rotate(7deg);
+  font-size: 17px;
+  transform: rotate(6deg);
 }
 
 .doge-c3.sps-pulse {
-  animation: dogePulse 1.2s ease-in-out infinite;
+  animation: dogePulse 1.1s ease-in-out infinite;
 }
 
 .doge-c4 {
-  top: 44px;
-  right: -2px;
+  top: 46px;
+  right: 0;
   color: #00f5ff;
+  font-size: 17px;
   transform: rotate(-6deg);
 }
 

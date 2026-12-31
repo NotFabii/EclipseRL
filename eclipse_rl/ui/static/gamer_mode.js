@@ -85,6 +85,8 @@
   let konamiPos = 0;
   let logoClickTimes = [];
   let liveSpsValue = null;
+  let synthRafId = null;
+  let synthResizeHandler = null;
 
   // ---------------------------------------------------------------------------
   // Style Injection Helpers
@@ -149,23 +151,242 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Animated Synthwave Wallpaper Canvas (Moving 3D Grid + Stars + Lightning!)
+  // Runs ONLY while body.rgb-gamer-mode is active; 0% CPU/GPU when disabled.
+  // ---------------------------------------------------------------------------
+  function startSynthwaveCanvas() {
+    stopSynthwaveCanvas();
+    const canvas = document.createElement("canvas");
+    canvas.id = "gamer-synthwave-bg";
+    canvas.className = "gamer-synthwave-bg";
+    canvas.setAttribute("aria-hidden", "true");
+    document.body.insertBefore(canvas, document.body.firstChild);
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let w = 0;
+    let h = 0;
+    const stars = [];
+    for (let i = 0; i < 85; i++) {
+      stars.push({
+        x: Math.random(),
+        y: Math.random() * 0.64,
+        r: 0.7 + Math.random() * 1.9,
+        vx: -0.004 - Math.random() * 0.012,
+        phase: Math.random() * Math.PI * 2,
+        hue: i % 3 === 0 ? "#00f5ff" : i % 3 === 1 ? "#ff2bd6" : "#ffffff",
+      });
+    }
+
+    const bolts = [
+      { side: "left", next: 0.8, life: 0, dur: 0.45, pts: [], color: "#c084fc" },
+      { side: "right", next: 2.1, life: 0, dur: 0.45, pts: [], color: "#00f5ff" },
+    ];
+
+    function genBolt(side) {
+      const pts = [];
+      const baseX = side === "left" ? w * (0.02 + Math.random() * 0.06) : w * (0.92 + Math.random() * 0.06);
+      let x = baseX;
+      let y = 0;
+      const steps = 11;
+      for (let i = 0; i <= steps; i++) {
+        pts.push([x, y]);
+        x += (Math.random() - 0.5) * 44;
+        y = (h * 0.78 * (i + 1)) / steps;
+      }
+      return pts;
+    }
+
+    function resize() {
+      const dpr = Math.min(global.devicePixelRatio || 1, 1.5);
+      w = global.innerWidth || 1280;
+      h = global.innerHeight || 720;
+      canvas.width = Math.max(1, Math.floor(w * dpr));
+      canvas.height = Math.max(1, Math.floor(h * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    resize();
+    synthResizeHandler = resize;
+    global.addEventListener("resize", resize);
+
+    let lastTs = performance.now();
+    let elapsed = 0;
+
+    function drawFrame(now) {
+      if (!gamerActive) return;
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+      elapsed += dt;
+
+      ctx.clearRect(0, 0, w, h);
+
+      const horizonY = h * 0.68;
+
+      // 1. Subtle pulsing cosmic aurora sweep behind cards
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 1.4);
+      const aurora = ctx.createRadialGradient(
+        w * (0.5 + 0.12 * Math.sin(elapsed * 0.45)),
+        horizonY,
+        10,
+        w * 0.5,
+        horizonY,
+        Math.max(w, h) * 0.62
+      );
+      aurora.addColorStop(0, "rgba(255, 0, 170, " + (0.24 + 0.1 * pulse).toFixed(3) + ")");
+      aurora.addColorStop(0.35, "rgba(139, 92, 246, " + (0.16 + 0.06 * pulse).toFixed(3) + ")");
+      aurora.addColorStop(0.68, "rgba(0, 229, 255, 0.08)");
+      aurora.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = aurora;
+      ctx.fillRect(0, 0, w, h);
+
+      // 2. Drifting twinkling neon starfield
+      for (let i = 0; i < stars.length; i++) {
+        const s = stars[i];
+        s.x += s.vx * dt;
+        if (s.x < 0) s.x += 1;
+        const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(elapsed * 3.2 + s.phase));
+        ctx.globalAlpha = tw;
+        ctx.fillStyle = s.hue;
+        ctx.beginPath();
+        ctx.arc(s.x * w, s.y * h, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      // 3. Glowing Outrun Horizon Bar
+      const hGrad = ctx.createLinearGradient(0, horizonY - 18, 0, horizonY + 22);
+      hGrad.addColorStop(0, "rgba(255, 0, 170, 0)");
+      hGrad.addColorStop(0.5, "rgba(255, 43, 214, 0.55)");
+      hGrad.addColorStop(0.65, "rgba(0, 245, 255, 0.45)");
+      hGrad.addColorStop(1, "rgba(0, 245, 255, 0)");
+      ctx.fillStyle = hGrad;
+      ctx.fillRect(0, horizonY - 18, w, 40);
+
+      // 4. Moving 3D Perspective Synthwave Grid (bottom 32%)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, horizonY, w, h - horizonY);
+      ctx.clip();
+
+      // Dark synthwave floor wash so grid lines pop sharply
+      const floorGrad = ctx.createLinearGradient(0, horizonY, 0, h);
+      floorGrad.addColorStop(0, "rgba(26, 6, 48, 0.55)");
+      floorGrad.addColorStop(1, "rgba(6, 3, 22, 0.72)");
+      ctx.fillStyle = floorGrad;
+      ctx.fillRect(0, horizonY, w, h - horizonY);
+
+      const vpX = w * 0.5;
+      const gridH = h - horizonY;
+
+      // Vertical perspective spokes radiating from vanishing point
+      ctx.lineWidth = 1.4;
+      const numCols = 22;
+      for (let i = -numCols; i <= numCols; i++) {
+        const spread = (i / numCols) * w * 2.15;
+        ctx.strokeStyle = i % 2 === 0 ? "rgba(0, 245, 255, 0.48)" : "rgba(255, 0, 170, 0.36)";
+        ctx.beginPath();
+        ctx.moveTo(vpX + spread * 0.06, horizonY);
+        ctx.lineTo(vpX + spread, h + 10);
+        ctx.stroke();
+      }
+
+      // Horizontal lines scrolling smoothly forward toward the camera!
+      const speed = 0.42; // cycles per second
+      const numRows = 14;
+      const scroll = (elapsed * speed) % 1;
+      for (let r = 0; r < numRows; r++) {
+        const t = (r + scroll) / numRows; // 0 at horizon -> 1 at bottom
+        const y = horizonY + Math.pow(t, 2.35) * gridH;
+        const alpha = Math.min(0.85, 0.14 + t * 0.78);
+        ctx.strokeStyle = r % 2 === 0
+          ? "rgba(255, 43, 214, " + alpha.toFixed(3) + ")"
+          : "rgba(0, 245, 255, " + (alpha * 0.9).toFixed(3) + ")";
+        ctx.lineWidth = 1 + t * 1.4;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // 5. Periodic Neon Lightning Flashes on Left & Right Edges
+      for (let b = 0; b < bolts.length; b++) {
+        const bolt = bolts[b];
+        if (bolt.life > 0) {
+          bolt.life -= dt;
+          const a = Math.max(0, bolt.life / bolt.dur);
+          ctx.save();
+          ctx.strokeStyle = bolt.color;
+          ctx.shadowColor = bolt.color;
+          ctx.shadowBlur = 22;
+          ctx.globalAlpha = a * 0.92;
+          ctx.lineWidth = 3.2;
+          ctx.beginPath();
+          bolt.pts.forEach((p, idx) => {
+            if (idx === 0) ctx.moveTo(p[0], p[1]);
+            else ctx.lineTo(p[0], p[1]);
+          });
+          ctx.stroke();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.restore();
+        } else {
+          bolt.next -= dt;
+          if (bolt.next <= 0) {
+            bolt.pts = genBolt(bolt.side);
+            bolt.dur = 0.28 + Math.random() * 0.24;
+            bolt.life = bolt.dur;
+            bolt.next = 1.6 + Math.random() * 2.8;
+            bolt.color = Math.random() > 0.5 ? "#d946ef" : "#00f5ff";
+          }
+        }
+      }
+
+      synthRafId = global.requestAnimationFrame(drawFrame);
+    }
+
+    synthRafId = global.requestAnimationFrame(drawFrame);
+  }
+
+  function stopSynthwaveCanvas() {
+    if (synthRafId !== null) {
+      global.cancelAnimationFrame(synthRafId);
+      synthRafId = null;
+    }
+    if (synthResizeHandler) {
+      global.removeEventListener("resize", synthResizeHandler);
+      synthResizeHandler = null;
+    }
+    const existing = $("gamer-synthwave-bg");
+    if (existing) existing.remove();
+  }
+
+  // ---------------------------------------------------------------------------
   // Secret MLG RGB Gamer Mode (0 KB WebP assets loaded until activated!)
   // ---------------------------------------------------------------------------
   function buildGamerOverlayDom() {
     if ($("gamer-mode-overlay")) return;
 
-    // 1. Topbar Nyan Cat + Animated Rainbow Streak
+    startSynthwaveCanvas();
+
+    // 1. Topbar Nyan Cat + Seamless Animated Pixel-Stepped Wavy Rainbow Trail
     const nyanSlot = $("gamer-nyan-slot");
     if (nyanSlot && !nyanSlot.querySelector(".gamer-nyan-track")) {
       const track = document.createElement("div");
       track.className = "gamer-nyan-track";
       track.setAttribute("aria-hidden", "true");
       track.innerHTML =
-        '<div class="gamer-rainbow-beam"></div>' +
+        '<div class="gamer-nyan-wave-wrap">' +
+        '  <div class="gamer-nyan-wave-scroll"></div>' +
+        "</div>" +
         '<img class="gamer-nyan-img" src="gamer/nyan_cat.webp" alt="" decoding="async">' +
         '<span class="gamer-spark s1">&#10022;</span>' +
         '<span class="gamer-spark s2">&#10022;</span>' +
-        '<span class="gamer-spark s3">&#10022;</span>';
+        '<span class="gamer-spark s3">&#10022;</span>' +
+        '<span class="gamer-spark s4">&#10022;</span>';
       nyanSlot.appendChild(track);
       nyanSlot.classList.remove("hidden");
     }
@@ -194,7 +415,7 @@
       '<img class="gamer-sticker gamer-chip-right" src="gamer/nacho_chip.webp" alt="" decoding="async">' +
       '<div class="gamer-sticker gamer-hitmarker-right">' +
       '  <svg viewBox="0 0 72 72" class="gamer-hitmarker-svg" xmlns="http://www.w3.org/2000/svg">' +
-      '    <circle cx="36" cy="36" r="24" fill="none" stroke="#39ff14" stroke-width="3" opacity="0.85"/>' +
+      '    <circle cx="36" cy="36" r="24" fill="none" stroke="#39ff14" stroke-width="3" opacity="0.9"/>' +
       '    <line x1="36" y1="4" x2="36" y2="20" stroke="#39ff14" stroke-width="3.2" stroke-linecap="round"/>' +
       '    <line x1="36" y1="52" x2="36" y2="68" stroke="#39ff14" stroke-width="3.2" stroke-linecap="round"/>' +
       '    <line x1="4" y1="36" x2="20" y2="36" stroke="#39ff14" stroke-width="3.2" stroke-linecap="round"/>' +
@@ -218,6 +439,7 @@
   }
 
   function removeGamerOverlayDom() {
+    stopSynthwaveCanvas();
     const overlay = $("gamer-mode-overlay");
     if (overlay) overlay.remove();
     const nyanSlot = $("gamer-nyan-slot");
