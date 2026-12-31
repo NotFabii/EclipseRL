@@ -3,16 +3,22 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>EclipseRL v3.0 — RL Telemetry &amp; Control Panel</title>
+  <title>EclipseRL v3.2 — RL Telemetry &amp; Control Panel</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%23818cf8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='%23090d16'/%3E%3Ccircle cx='16' cy='16' r='10' fill='url(%23g)'/%3E%3Ccircle cx='20' cy='13' r='8' fill='%23090d16'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <!-- Safe Mode Escape Hatch Banner (?nocss=1) -->
+  <div class="nocss-banner hidden" id="nocss-banner" role="status">
+    <span>Safe mode (<code>?nocss=1</code>): Custom CSS disabled</span>
+    <button type="button" class="chip-btn" id="btn-exit-nocss">Re-enable CSS</button>
+  </div>
+
   <div class="app-shell">
     <!-- ================================================================ TOP BAR -->
     <header class="topbar">
       <div class="topbar-left">
-        <div class="brand" title="EclipseRL v3.0 Control Panel">
+        <div class="brand" title="EclipseRL v3.2 Control Panel">
           <svg class="brand-logo" viewBox="0 0 36 36" aria-hidden="true">
             <defs>
               <linearGradient id="eclipseGrad" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -28,7 +34,7 @@
           </svg>
           <div class="brand-text">
             <span class="brand-name">EclipseRL</span>
-            <span class="version-pill" id="app-version">v3.0</span>
+            <span class="version-pill" id="app-version">v3.2</span>
           </div>
         </div>
 
@@ -54,7 +60,27 @@
         </div>
       </div>
 
+      <!-- Secret Gamer Mode Nyan Cat Center Slot (empty/0 KB until activated) -->
+      <div class="gamer-nyan-slot hidden" id="gamer-nyan-slot"></div>
+
       <div class="topbar-right">
+        <!-- Secret Gamer Mode Exit Pill (only visible when Gamer Mode active) -->
+        <button type="button" class="btn btn-sm gamer-exit-pill hidden" id="btn-exit-gamer-mode" title="Return to standard theme">
+          Exit Gamer Mode
+        </button>
+
+        <!-- Theme & Custom CSS Button -->
+        <button type="button" class="btn btn-secondary btn-sm theme-css-trigger" id="btn-theme-css" title="Themes &amp; Custom CSS">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" width="14" height="14" aria-hidden="true">
+            <circle cx="10" cy="10" r="7.5"/>
+            <circle cx="7.5" cy="8" r="1" fill="currentColor"/>
+            <circle cx="10.5" cy="6.5" r="1" fill="currentColor"/>
+            <circle cx="13" cy="8.5" r="1" fill="currentColor"/>
+            <path d="M12.5 13.2a2.2 2.2 0 0 1-3.1 0"/>
+          </svg>
+          <span>Theme &amp; CSS</span>
+        </button>
+
         <!-- Live GPU Pill -->
         <div class="gpu-pill" id="gpu-pill" title="GPU Telemetry">
           <div class="gpu-pill-head">
@@ -223,6 +249,69 @@
             <div class="kpi-sub" id="kpi-gpu-sub">Temp: --&deg;C</div>
           </article>
         </div>
+
+        <!-- v3.2 Learner Health & Signal Diagnostics (GNS / SNR / Auto-Tuner) -->
+        <section class="card health-diag-card" id="learner-health-card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Learner Health &amp; Signal Diagnostics</h3>
+              <p class="card-subtitle">Gradient Noise Scale (GNS), signal-to-noise ratio, network health &amp; live auto-tuner events</p>
+            </div>
+            <div class="card-actions">
+              <span class="badge badge-slate" id="health-status-badge">Awaiting v3.2 Telemetry</span>
+            </div>
+          </div>
+
+          <div class="health-metrics-grid">
+            <div class="health-metric-tile">
+              <div class="health-metric-head">
+                <span class="est-stat-label">Signal Share % (GNS)</span>
+                <span class="mono-stat health-hint" id="diag-signal-tag">&mdash;</span>
+              </div>
+              <div class="health-metric-val accent-cyan" id="diag-signal-share">&mdash;</div>
+              <div class="health-mini-bar">
+                <div class="health-mini-fill" id="diag-signal-bar" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <div class="health-metric-tile">
+              <span class="est-stat-label">Critical Batch (<code>B_crit</code>)</span>
+              <div class="health-metric-val" id="diag-b-crit">&mdash;</div>
+              <span class="health-metric-sub" id="diag-b-crit-sub">Optimal batch scale</span>
+            </div>
+
+            <div class="health-metric-tile">
+              <span class="est-stat-label">Grad SNR</span>
+              <div class="health-metric-val accent-emerald" id="diag-grad-snr">&mdash;</div>
+              <span class="health-metric-sub">Signal / noise ratio</span>
+            </div>
+
+            <div class="health-metric-tile">
+              <span class="est-stat-label">Weight Norm</span>
+              <div class="health-metric-val" id="diag-weight-norm">&mdash;</div>
+              <span class="health-metric-sub">Global L2 parameter norm</span>
+            </div>
+
+            <div class="health-metric-tile">
+              <span class="est-stat-label">Dormant Neurons %</span>
+              <div class="health-metric-val accent-amber" id="diag-dormant">&mdash;</div>
+              <span class="health-metric-sub">Plasticity health check</span>
+            </div>
+
+            <div class="health-metric-tile">
+              <span class="est-stat-label">Active LR / KL</span>
+              <div class="health-metric-val accent-indigo" id="diag-lr-kl">&mdash;</div>
+              <span class="health-metric-sub" id="diag-lr-kl-sub">Adaptive optimizer state</span>
+            </div>
+          </div>
+
+          <div class="tuner-events-strip">
+            <span class="tune-section-label">Recent Auto-Tuner Events</span>
+            <div class="tuner-events-list" id="diag-tuner-events">
+              <span class="tuner-event-empty">No auto-tuner events recorded yet.</span>
+            </div>
+          </div>
+        </section>
 
         <!-- Dashboard Main Split: Charts + Live Tuning -->
         <div class="dashboard-body">
@@ -1007,6 +1096,81 @@
           </div>
         </div>
 
+        <!-- v3.2 8-Axis Skill Radar & Checkpoint Diff -->
+        <div class="card skill-radar-card" id="skill-radar-card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">8-Axis Skill Radar &amp; Checkpoint Diff</h3>
+              <p class="card-subtitle">Compare Checkpoint A (cyan) vs Checkpoint B (orange) on deterministic evaluation arenas</p>
+            </div>
+            <div class="card-actions">
+              <span class="badge badge-slate" id="diff-status-badge">Ready</span>
+            </div>
+          </div>
+
+          <div class="diff-controls-bar">
+            <div class="field diff-field">
+              <label for="diff-ckpt-a">Checkpoint A <span class="legend-inline-dot cyan"></span></label>
+              <input type="text" id="diff-ckpt-a" class="text-input input-sm mono" list="diff-ckpt-options" placeholder="Select or enter checkpoint A path...">
+            </div>
+            <div class="field diff-field">
+              <label for="diff-ckpt-b">Checkpoint B <span class="legend-inline-dot orange"></span></label>
+              <input type="text" id="diff-ckpt-b" class="text-input input-sm mono" list="diff-ckpt-options" placeholder="Select or enter checkpoint B path...">
+            </div>
+            <datalist id="diff-ckpt-options"></datalist>
+            <div class="diff-action-wrap">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-compare-ckpts">Compare Checkpoints</button>
+            </div>
+          </div>
+
+          <div class="diff-body-grid">
+            <div class="radar-stage-col">
+              <div class="radar-legend-row">
+                <span class="radar-legend-pill cyan"><span class="legend-inline-dot cyan"></span><span id="radar-label-a">Checkpoint A</span></span>
+                <span class="radar-legend-pill orange"><span class="legend-inline-dot orange"></span><span id="radar-label-b">Checkpoint B</span></span>
+              </div>
+              <div class="radar-canvas-wrap">
+                <canvas id="chart-skill-radar"></canvas>
+              </div>
+            </div>
+
+            <div class="diff-metrics-col">
+              <div class="diff-badges-grid">
+                <div class="diff-badge-tile">
+                  <span class="est-stat-label">Action Agreement</span>
+                  <div class="diff-badge-val accent-cyan" id="diff-agreement">&mdash;</div>
+                </div>
+                <div class="diff-badge-tile">
+                  <span class="est-stat-label">Mean Policy KL</span>
+                  <div class="diff-badge-val accent-amber" id="diff-kl">&mdash;</div>
+                </div>
+                <div class="diff-badge-tile">
+                  <span class="est-stat-label">H2H Goal Share (A)</span>
+                  <div class="diff-badge-val accent-emerald" id="diff-goal-share">&mdash;</div>
+                </div>
+              </div>
+
+              <div class="table-wrap diff-table-wrap">
+                <table class="data-table diff-axes-table">
+                  <thead>
+                    <tr>
+                      <th>Skill Axis</th>
+                      <th class="text-right">Ckpt A</th>
+                      <th class="text-right">Ckpt B</th>
+                      <th class="text-right">Delta (B &minus; A)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="diff-axes-tbody">
+                    <tr class="empty-row">
+                      <td colspan="4">Pick two checkpoints above and click Compare Checkpoints to view the 8-axis skill breakdown.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-header">
             <div>
@@ -1476,13 +1640,85 @@
     </div>
   </div>
 
+  <!-- Theme & Custom CSS Modal / Drawer -->
+  <div class="studio-modal-backdrop hidden" id="theme-css-modal" role="dialog" aria-modal="true" aria-labelledby="theme-css-modal-title">
+    <div class="studio-modal-card theme-modal-card">
+      <div class="studio-modal-head">
+        <div>
+          <h3 class="card-title" id="theme-css-modal-title">Theme &amp; Custom CSS</h3>
+          <p class="card-subtitle">Switch built-in cockpit themes or inject live Custom CSS (safe escape hatch: <code>?nocss=1</code>)</p>
+        </div>
+        <div class="studio-modal-actions">
+          <span class="badge badge-emerald hidden" id="server-css-badge">--custom-css Active</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="theme-css-close">Close</button>
+        </div>
+      </div>
+
+      <div class="theme-modal-section">
+        <div class="theme-section-head">
+          <label for="theme-select" class="tune-section-label">Built-in Theme</label>
+          <select id="theme-select" class="select-control select-sm" aria-label="Built-in UI Theme">
+            <option value="default">Default Dark</option>
+            <option value="midnight">Midnight</option>
+            <option value="high-contrast">High Contrast</option>
+            <option value="cyber-cyan">Cyber Cyan</option>
+          </select>
+        </div>
+        <div class="theme-swatch-grid">
+          <button type="button" class="theme-swatch-card active" data-theme-pick="default">
+            <span class="swatch-preview" style="background:linear-gradient(135deg,#090d16 55%,#38bdf8 55%,#818cf8)"></span>
+            <span>Default Dark</span>
+          </button>
+          <button type="button" class="theme-swatch-card" data-theme-pick="midnight">
+            <span class="swatch-preview" style="background:linear-gradient(135deg,#03050a 55%,#6366f1 55%,#a855f7)"></span>
+            <span>Midnight</span>
+          </button>
+          <button type="button" class="theme-swatch-card" data-theme-pick="high-contrast">
+            <span class="swatch-preview" style="background:linear-gradient(135deg,#000000 55%,#38bdf8 55%,#fde047)"></span>
+            <span>High Contrast</span>
+          </button>
+          <button type="button" class="theme-swatch-card" data-theme-pick="cyber-cyan">
+            <span class="swatch-preview" style="background:linear-gradient(135deg,#03121a 55%,#06b6d4 55%,#2dd4bf)"></span>
+            <span>Cyber Cyan</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="theme-modal-section">
+        <div class="theme-section-head">
+          <label for="custom-css-editor" class="tune-section-label">Live Custom CSS Editor</label>
+          <div class="theme-css-actions">
+            <input type="file" id="css-file-input" accept=".css,text/css" class="hidden">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-css-load">Load .css</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-css-download">Download .css</button>
+            <button type="button" class="btn btn-danger-soft btn-sm" id="btn-css-reset">Reset CSS</button>
+          </div>
+        </div>
+        <textarea id="custom-css-editor" class="custom-css-textarea mono" rows="7" spellcheck="false" placeholder="/* Override any CSS variable or selector live! Example: */&#10;:root {&#10;  --accent: #38bdf8;&#10;  --bg: #090d16;&#10;}"></textarea>
+      </div>
+
+      <div class="theme-modal-section">
+        <span class="tune-section-label">CSS Variables Cheat Sheet (click to insert)</span>
+        <div class="css-vars-cheatsheet" id="css-vars-cheatsheet"></div>
+      </div>
+
+      <div class="theme-modal-section hidden" id="gamer-secret-section">
+        <div class="theme-section-head">
+          <span class="tune-section-label">Secret Unlocked Mode</span>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-toggle-gamer-modal">Enable RGB Gamer Mode</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notifications -->
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
-  <!-- Scripts: Zero CDN, strict load order (charts -> viewer3d -> app -> studio) -->
+  <!-- Scripts: Zero CDN, strict load order (charts -> viewer3d -> app -> studio -> gamer_mode) -->
   <script src="charts.js"></script>
   <script src="viewer3d.js"></script>
   <script src="app.js"></script>
   <script src="studio.js"></script>
+  <script src="gamer_mode.js"></script>
 </body>
 </html>
