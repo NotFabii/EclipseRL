@@ -222,88 +222,151 @@
 
       ctx.clearRect(0, 0, w, h);
 
-      const horizonY = h * 0.68;
+      const horizonY = h * 0.64;
 
-      // 1. Subtle pulsing cosmic aurora sweep behind cards
-      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 1.4);
+      // 1. Intense pulsing hyper-neon synthwave aurora & disco sweep
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 2.4);
       const aurora = ctx.createRadialGradient(
-        w * (0.5 + 0.12 * Math.sin(elapsed * 0.45)),
+        w * (0.5 + 0.18 * Math.sin(elapsed * 0.9)),
         horizonY,
         10,
         w * 0.5,
         horizonY,
-        Math.max(w, h) * 0.62
+        Math.max(w, h) * 0.72
       );
-      aurora.addColorStop(0, "rgba(255, 0, 170, " + (0.24 + 0.1 * pulse).toFixed(3) + ")");
-      aurora.addColorStop(0.35, "rgba(139, 92, 246, " + (0.16 + 0.06 * pulse).toFixed(3) + ")");
-      aurora.addColorStop(0.68, "rgba(0, 229, 255, 0.08)");
+      aurora.addColorStop(0, "rgba(255, 0, 200, " + (0.48 + 0.16 * pulse).toFixed(3) + ")");
+      aurora.addColorStop(0.28, "rgba(168, 0, 255, " + (0.34 + 0.1 * pulse).toFixed(3) + ")");
+      aurora.addColorStop(0.55, "rgba(0, 255, 255, " + (0.20 + 0.08 * (1 - pulse)).toFixed(3) + ")");
+      aurora.addColorStop(0.8, "rgba(57, 255, 20, 0.10)");
       aurora.addColorStop(1, "rgba(0, 0, 0, 0)");
       ctx.fillStyle = aurora;
       ctx.fillRect(0, 0, w, h);
 
-      // 2. Drifting twinkling neon starfield
+      // 1b. Classic Outrun Segmented Neon Retro Sun on the horizon!
+      const sunR = Math.min(w, h) * 0.19;
+      const sunX = w * 0.5;
+      const sunY = horizonY - sunR * 0.18;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
+      ctx.clip();
+      const sunGrad = ctx.createLinearGradient(sunX, sunY - sunR, sunX, sunY + sunR);
+      sunGrad.addColorStop(0, "rgba(255, 245, 0, 0.85)");
+      sunGrad.addColorStop(0.35, "rgba(255, 110, 0, 0.82)");
+      sunGrad.addColorStop(0.7, "rgba(255, 0, 140, 0.80)");
+      sunGrad.addColorStop(1, "rgba(160, 0, 255, 0.75)");
+      ctx.fillStyle = sunGrad;
+      ctx.fillRect(sunX - sunR, sunY - sunR, sunR * 2, sunR * 2);
+      // Animated retro horizontal scan slices through lower sun
+      ctx.globalCompositeOperation = "destination-out";
+      const sliceOffset = (elapsed * 18) % 14;
+      for (let sy = sunY - sunR * 0.05 + sliceOffset; sy < sunY + sunR; sy += 14) {
+        const frac = Math.max(0, (sy - (sunY - sunR * 0.05)) / (sunR * 1.05));
+        ctx.fillStyle = "rgba(0,0,0,1)";
+        ctx.fillRect(sunX - sunR, sy, sunR * 2, 1.5 + frac * 6.5);
+      }
+      ctx.restore();
+
+      // 1c. Sweeping Rave Laser Beams from bottom corners!
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      const laserColors = ["#00ffff", "#ff00cc", "#39ff14", "#ffe600"];
+      for (let l = 0; l < 4; l++) {
+        const fromLeft = l % 2 === 0;
+        const ox = fromLeft ? 0 : w;
+        const oy = h * 0.92;
+        const angle = fromLeft
+          ? -0.25 - 0.55 * (0.5 + 0.5 * Math.sin(elapsed * (1.1 + l * 0.35) + l * 1.7))
+          : Math.PI + 0.25 + 0.55 * (0.5 + 0.5 * Math.cos(elapsed * (1.0 + l * 0.3) + l * 1.3));
+        const len = Math.max(w, h) * 1.2;
+        const grad = ctx.createLinearGradient(ox, oy, ox + Math.cos(angle) * len, oy + Math.sin(angle) * len);
+        grad.addColorStop(0, laserColors[l]);
+        grad.addColorStop(0.5, laserColors[l] + "44");
+        grad.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = 4;
+        ctx.globalAlpha = 0.26;
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(ox + Math.cos(angle) * len, oy + Math.sin(angle) * len);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // 2. Fast twinkling hyper-colored neon starfield
       for (let i = 0; i < stars.length; i++) {
         const s = stars[i];
-        s.x += s.vx * dt;
+        s.x += s.vx * dt * 2.2;
         if (s.x < 0) s.x += 1;
-        const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(elapsed * 3.2 + s.phase));
+        const tw = 0.4 + 0.6 * (0.5 + 0.5 * Math.sin(elapsed * 5.0 + s.phase));
         ctx.globalAlpha = tw;
         ctx.fillStyle = s.hue;
+        ctx.shadowColor = s.hue;
+        ctx.shadowBlur = 8;
         ctx.beginPath();
-        ctx.arc(s.x * w, s.y * h, s.r, 0, Math.PI * 2);
+        ctx.arc(s.x * w, s.y * h, s.r * 1.2, 0, Math.PI * 2);
         ctx.fill();
       }
+      ctx.shadowBlur = 0;
       ctx.globalAlpha = 1;
 
-      // 3. Glowing Outrun Horizon Bar
-      const hGrad = ctx.createLinearGradient(0, horizonY - 18, 0, horizonY + 22);
-      hGrad.addColorStop(0, "rgba(255, 0, 170, 0)");
-      hGrad.addColorStop(0.5, "rgba(255, 43, 214, 0.55)");
-      hGrad.addColorStop(0.65, "rgba(0, 245, 255, 0.45)");
-      hGrad.addColorStop(1, "rgba(0, 245, 255, 0)");
+      // 3. Blazing Double-Neon Outrun Horizon Beam
+      const hGrad = ctx.createLinearGradient(0, horizonY - 26, 0, horizonY + 28);
+      hGrad.addColorStop(0, "rgba(255, 0, 200, 0)");
+      hGrad.addColorStop(0.45, "rgba(255, 0, 200, 0.85)");
+      hGrad.addColorStop(0.55, "rgba(255, 255, 255, 0.92)");
+      hGrad.addColorStop(0.68, "rgba(0, 255, 255, 0.82)");
+      hGrad.addColorStop(1, "rgba(0, 255, 255, 0)");
       ctx.fillStyle = hGrad;
-      ctx.fillRect(0, horizonY - 18, w, 40);
+      ctx.fillRect(0, horizonY - 26, w, 54);
 
-      // 4. Moving 3D Perspective Synthwave Grid (bottom 32%)
+      // 4. High-Speed Glowing 3D Perspective Synthwave Grid (bottom 36%)
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, horizonY, w, h - horizonY);
       ctx.clip();
 
-      // Dark synthwave floor wash so grid lines pop sharply
       const floorGrad = ctx.createLinearGradient(0, horizonY, 0, h);
-      floorGrad.addColorStop(0, "rgba(26, 6, 48, 0.55)");
-      floorGrad.addColorStop(1, "rgba(6, 3, 22, 0.72)");
+      floorGrad.addColorStop(0, "rgba(55, 0, 95, 0.68)");
+      floorGrad.addColorStop(0.5, "rgba(18, 0, 48, 0.72)");
+      floorGrad.addColorStop(1, "rgba(6, 2, 24, 0.82)");
       ctx.fillStyle = floorGrad;
       ctx.fillRect(0, horizonY, w, h - horizonY);
 
       const vpX = w * 0.5;
       const gridH = h - horizonY;
 
-      // Vertical perspective spokes radiating from vanishing point
-      ctx.lineWidth = 1.4;
-      const numCols = 22;
+      // Vertical perspective spokes radiating from vanishing point with rainbow hue shift!
+      const hueShift = (elapsed * 60) % 360;
+      const numCols = 24;
       for (let i = -numCols; i <= numCols; i++) {
-        const spread = (i / numCols) * w * 2.15;
-        ctx.strokeStyle = i % 2 === 0 ? "rgba(0, 245, 255, 0.48)" : "rgba(255, 0, 170, 0.36)";
+        const spread = (i / numCols) * w * 2.25;
+        ctx.lineWidth = i % 2 === 0 ? 2.0 : 1.5;
+        ctx.strokeStyle =
+          i % 3 === 0
+            ? "hsla(" + ((185 + hueShift * 0.4) % 360) + ", 100%, 58%, 0.78)"
+            : i % 3 === 1
+            ? "hsla(" + ((315 + hueShift * 0.4) % 360) + ", 100%, 58%, 0.72)"
+            : "hsla(" + ((115 + hueShift * 0.4) % 360) + ", 100%, 55%, 0.52)";
         ctx.beginPath();
-        ctx.moveTo(vpX + spread * 0.06, horizonY);
+        ctx.moveTo(vpX + spread * 0.05, horizonY);
         ctx.lineTo(vpX + spread, h + 10);
         ctx.stroke();
       }
 
-      // Horizontal lines scrolling smoothly forward toward the camera!
-      const speed = 0.42; // cycles per second
-      const numRows = 14;
+      // Horizontal lines rushing fast toward the camera!
+      const speed = 0.75;
+      const numRows = 16;
       const scroll = (elapsed * speed) % 1;
       for (let r = 0; r < numRows; r++) {
-        const t = (r + scroll) / numRows; // 0 at horizon -> 1 at bottom
-        const y = horizonY + Math.pow(t, 2.35) * gridH;
-        const alpha = Math.min(0.85, 0.14 + t * 0.78);
-        ctx.strokeStyle = r % 2 === 0
-          ? "rgba(255, 43, 214, " + alpha.toFixed(3) + ")"
-          : "rgba(0, 245, 255, " + (alpha * 0.9).toFixed(3) + ")";
-        ctx.lineWidth = 1 + t * 1.4;
+        const t = (r + scroll) / numRows;
+        const y = horizonY + Math.pow(t, 2.2) * gridH;
+        const alpha = Math.min(0.98, 0.25 + t * 0.82);
+        ctx.strokeStyle =
+          r % 2 === 0
+            ? "rgba(255, 0, 220, " + alpha.toFixed(3) + ")"
+            : "rgba(0, 255, 255, " + alpha.toFixed(3) + ")";
+        ctx.lineWidth = 1.4 + t * 2.2;
         ctx.beginPath();
         ctx.moveTo(0, y);
         ctx.lineTo(w, y);
@@ -311,7 +374,7 @@
       }
       ctx.restore();
 
-      // 5. Periodic Neon Lightning Flashes on Left & Right Edges
+      // 5. Frequent Hyper-Bright Electric Lightning Flashes on Left & Right Edges
       for (let b = 0; b < bolts.length; b++) {
         const bolt = bolts[b];
         if (bolt.life > 0) {
@@ -320,9 +383,9 @@
           ctx.save();
           ctx.strokeStyle = bolt.color;
           ctx.shadowColor = bolt.color;
-          ctx.shadowBlur = 22;
-          ctx.globalAlpha = a * 0.92;
-          ctx.lineWidth = 3.2;
+          ctx.shadowBlur = 32;
+          ctx.globalAlpha = a;
+          ctx.lineWidth = 4.6;
           ctx.beginPath();
           bolt.pts.forEach((p, idx) => {
             if (idx === 0) ctx.moveTo(p[0], p[1]);
@@ -330,17 +393,18 @@
           });
           ctx.stroke();
           ctx.strokeStyle = "#ffffff";
-          ctx.lineWidth = 1.2;
+          ctx.lineWidth = 1.8;
           ctx.stroke();
           ctx.restore();
         } else {
           bolt.next -= dt;
           if (bolt.next <= 0) {
             bolt.pts = genBolt(bolt.side);
-            bolt.dur = 0.28 + Math.random() * 0.24;
+            bolt.dur = 0.34 + Math.random() * 0.28;
             bolt.life = bolt.dur;
-            bolt.next = 1.6 + Math.random() * 2.8;
-            bolt.color = Math.random() > 0.5 ? "#d946ef" : "#00f5ff";
+            bolt.next = 0.7 + Math.random() * 1.4;
+            const palette = ["#ff00dd", "#00ffff", "#39ff14", "#ffe600"];
+            bolt.color = palette[Math.floor(Math.random() * palette.length)];
           }
         }
       }
