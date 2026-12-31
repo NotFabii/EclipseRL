@@ -456,6 +456,19 @@ tests/         450+ pytest tests (set ECLIPSE_MESHES to run GPU simulator & 120 
 
 ---
 
+## Cheating & Online Matchmaking
+
+EclipseRL is built for reinforcement learning research, offline custom matches, and the [RLBot](https://rlbot.org)
+community. Unfortunately, machine learning bots are sometimes abused to cheat in online or ranked Rocket League
+matches.
+
+As the creator of EclipseRL, I (`NotFabii`) am **strongly against cheating and online botting** in Rocket League.
+EclipseRL is strictly intended for offline RLBot play and research, and I will not support anyone suspected of using it
+for online cheating or malicious activity. Commercial use (including selling or monetizing bots trained with EclipseRL)
+is also prohibited under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+
+---
+
 ## License & Attribution
 
 **PolyForm Noncommercial License 1.0.0 (`PolyForm-Noncommercial-1.0.0`)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
