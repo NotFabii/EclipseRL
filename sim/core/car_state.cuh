@@ -37,6 +37,7 @@ struct CarState {
     int worldContact;
     int releasedDuringJump;
     int departingSurface;
+    int jumpCooldown;          // ticks remaining in grounded re-jump cooldown (0..19, cleared when airborne)
     int lastJump;
     int bumpOther;             // index of the most recently bumped car, -1
     int ballTouchTick;         // last tick with ball contact, -1

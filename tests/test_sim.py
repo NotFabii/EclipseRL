@@ -310,3 +310,75 @@ def test_predict_ball_live_matches_predict_ball(meshes):
 
     with pytest.raises(ValueError, match="device"):
         sim.predict_ball_live(torch.empty((N, n_steps, 6), device="cpu"), n_steps=n_steps)
+
+
+def test_rapid_jump_and_walldash_cooldown(meshes):
+    """Rapid jump inputs must not trigger a second ground jump, restart sustain, or bypass the 0.15s grounded cooldown."""
+    sim = Sim(meshes, 2, 2, tick_skip=1, seed=41)
+    s = torch.ones(2, 87, dtype=torch.float32)
+    # Ball far away
+    s[:, 0:3] = torch.tensor([-2000.0, 2000.0, 93.15])
+    s[:, 3:9] = 0.0
+    # Car 1 idle
+    s[:, 31:34] = torch.tensor([-2000.0, 3500.0, 17.5])
+    s[:, 34:40] = 0.0
+    s[:, 40:43] = torch.tensor([1.0, 0.0, 0.0])
+    s[:, 43:46] = torch.tensor([0.0, 0.0, 1.0])
+    s[:, 46:53] = torch.tensor([0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0])
+
+    # Sim 0: Car 0 driving on flat ground; test rapid jump-release-jump during takeoff
+    s[0, 9:12] = torch.tensor([0.0, -2000.0, 17.01])
+    s[0, 12:15] = torch.tensor([0.0, 1400.0, 0.0])
+    s[0, 15:18] = 0.0
+    s[0, 18:21] = torch.tensor([0.0, 1.0, 0.0])
+    s[0, 21:24] = torch.tensor([0.0, 0.0, 1.0])
+    s[0, 24:31] = torch.tensor([100.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+
+    # Sim 1: Car 0 slamming into right wall (x=4096, up=[-1,0,0], vx=+380 -> stays grounded with vx>0 after jump!)
+    s[1, 9:12] = torch.tensor([4076.0, -2000.0, 900.0])
+    s[1, 12:15] = torch.tensor([380.0, 1400.0, 0.0])
+    s[1, 15:18] = 0.0
+    s[1, 18:21] = torch.tensor([0.0, 1.0, 0.0])
+    s[1, 21:24] = torch.tensor([-1.0, 0.0, 0.0])
+    s[1, 24:31] = torch.tensor([100.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+
+    sim.set_state(s.cuda())
+    ctl = torch.zeros(2, 2, 8, device="cuda", dtype=torch.float32)
+    ctl[:, 0, 0] = 1.0  # throttle=1
+
+    # Settle 2 ticks on surface
+    for _ in range(2):
+        sim.step(ctl)
+
+    # Tick 0: press jump on both sims
+    ctl[:, 0, 5] = 1.0
+    sim.step(ctl)
+    # Tick 1: release jump during JUMP_MIN_TIME
+    ctl[:, 0, 5] = 0.0
+    sim.step(ctl)
+    # Tick 2: re-press jump while JUMP_MIN_TIME still active (must NOT restart sustain!)
+    ctl[:, 0, 5] = 1.0
+    sim.step(ctl)
+    sim.step(ctl)
+    # Tick 4: release then re-press on tick 5 while wheels still grounded on takeoff
+    ctl[:, 0, 5] = 0.0
+    sim.step(ctl)
+    ctl[:, 0, 5] = 1.0
+    sim.step(ctl)
+    ext = sim.export_ext()
+    # Sim 0: single jump (~270-310 uu/s), NOT double-jumped (~580 uu/s) and NOT still sustaining jump
+    vz0 = sim.export().car_vel[0, 0, 2].item()
+    assert 220.0 < vz0 < 340.0, f"unintended 2nd ground jump or sustain restart: vz={vz0:.1f}"
+    assert ext.is_jumping[0, 0].item() < 0.5
+
+    # Sim 1: stays grounded on wall; re-pressing at tick +12 and +16 must stay blocked by 0.15s cooldown
+    ctl[:, 0, 5] = 0.0
+    for t in range(6, 22):
+        ctl[1, 0, 5] = 1.0 if t in (12, 16, 20) else 0.0
+        sim.step(ctl)
+        ext = sim.export_ext()
+        if t in (12, 16):
+            assert ext.is_jumping[1, 0].item() < 0.5, f"grounded re-jump fired too early at +{t} ticks"
+        elif t == 20:
+            assert ext.is_jumping[1, 0].item() > 0.5, "grounded re-jump should be allowed at +20 ticks"
+    sim.close()

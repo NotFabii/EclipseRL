@@ -52,6 +52,7 @@ constexpr float BRAKING_NO_THROTTLE_SPEED_THRESH = 0.01f, THROTTLE_DEADZONE = 0.
 constexpr float THROTTLE_AIR_ACCEL = 200.f / 3.f;
 constexpr float JUMP_ACCEL = 4375.f / 3.f, JUMP_IMMEDIATE_FORCE = 875.f / 3.f;
 constexpr float JUMP_MIN_TIME = 0.0249f, JUMP_RESET_TIME_PAD = (1.f / 40.f), JUMP_MAX_TIME = 0.2f;
+constexpr int JUMP_GROUND_COOLDOWN_TICKS = 19;   // real RL 120 Hz: +18 ticks (0.15s) blocked while grounded, +19 allowed; cleared on !onGround
 constexpr float JUMP_PRE_MIN_ACCEL_SCALE = 0.62f;   // Car.cpp _UpdateJump
 constexpr float DOUBLEJUMP_MAX_DELAY = 1.25f;
 constexpr float FLIP_Z_DAMP_120 = 0.35f, FLIP_Z_DAMP_START = 0.15f, FLIP_Z_DAMP_END = 0.21f;
@@ -701,10 +702,17 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
     }
 
     // ---- _UpdateJump (real Rocket League: StartJump immediate impulse + full 1.0x JUMP_ACCEL, no 0.62 hack) ----
-    // Suspension rays can remain grounded while the car leaves the launch surface.
-    // A loss of ground or an end to separation releases this block for landing.
-    if (c.departingSurface && (!c.onGround || dot(c.vel, c.wheelNormal) <= 0.f))
+    // Suspension rays can remain grounded while the car leaves the launch surface, and real RL also enforces
+    // a 0.15s (18-tick) grounded re-jump cooldown even when velocity stays pressed into the wall/floor.
+    // Leaving the surface (!onGround) clears both guards immediately for landing.
+    if (!c.onGround) {
         c.departingSurface = 0;
+        c.jumpCooldown = 0;
+    } else {
+        if (c.jumpCooldown > 0) c.jumpCooldown--;
+        if (c.departingSurface && dot(c.vel, c.wheelNormal) <= 0.f)
+            c.departingSurface = 0;
+    }
     if (c.onGround && !c.isJumping) {
         if (c.hasJumped && c.jumpTime < JUMP_MIN_TIME + JUMP_RESET_TIME_PAD) {
         } else {
@@ -717,9 +725,10 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
         if (!ctl.jump) c.releasedDuringJump = 1;
         c.isJumping = c.jumpTime < JUMP_MIN_TIME ||
                       (!c.releasedDuringJump && ctl.jump && c.jumpTime < JUMP_MAX_TIME);
-    } else if (c.onGround && !c.hasJumped && !c.departingSurface && jumpPressed) {
+    } else if (c.onGround && !c.hasJumped && !c.departingSurface && c.jumpCooldown == 0 && jumpPressed) {
         c.releasedDuringJump = 0;
         c.departingSurface = 1;
+        c.jumpCooldown = JUMP_GROUND_COOLDOWN_TICKS;
         c.isJumping = 1;
         c.jumpTime = 0;
         applyCentralImpulse(c, k, up * JUMP_IMMEDIATE_FORCE * UU_TO_BT * CAR_MASS_BT);

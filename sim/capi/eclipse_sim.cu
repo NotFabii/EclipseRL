@@ -96,6 +96,7 @@ __device__ __forceinline__ uint32_t packCarFlags(const CarState& k) {
     f |= (uint32_t)(k.autoFlipTorqueScale > 0.f)    << 22;
     f |= (uint32_t)(k.releasedDuringJump != 0) << 23;
     f |= (uint32_t)(k.departingSurface != 0) << 24;
+    f |= ((uint32_t)(k.jumpCooldown & 0x1F)) << 25;
     return f;
 }
 
@@ -114,6 +115,7 @@ __device__ __forceinline__ void unpackCarFlags(CarState& k, uint32_t f) {
     k.worldContact    = (f >> 11) & 1u;
     k.releasedDuringJump = (f >> 23) & 1u;
     k.departingSurface = (f >> 24) & 1u;
+    k.jumpCooldown    = (int)((f >> 25) & 0x1Fu);
     k.lastJump        = (f >> 12) & 1u;
     k.justRespawned   = (f >> 13) & 1u;
     k.wheelContacts   = (int)((f >> 14) & 0xFu);
@@ -2265,6 +2267,8 @@ __global__ void kSetStateExt(uint32_t* __restrict__ g, int nSims, int nCars, con
         k.lastJump = s[41] > 0.5f ? 1 : 0;
         k.departingSurface = k.onGround && (k.hasJumped || k.isJumping);
         k.releasedDuringJump = k.isJumping && !k.lastJump;
+        k.jumpCooldown = (k.onGround && (k.hasJumped || k.isJumping))
+            ? max(0, JUMP_GROUND_COOLDOWN_TICKS - (int)rintf(k.jumpTime * 120.f)) : 0;
         k.bumpOther = -1; k.ballTouchTick = -1; k.extraImpulseTick = -1000000;
         k.rngState = (int)hmix(aux.seed, (unsigned)i, (unsigned)c + 17u);
         s += ESIM_CAR_EXT_W;
