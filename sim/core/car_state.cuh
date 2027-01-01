@@ -35,6 +35,8 @@ struct CarState {
     int onGround, hasJumped, hasDoubleJumped, hasFlipped, isFlipping, isJumping;
     int isBoosting, isSupersonic, isAutoFlipping, isDemoed;
     int worldContact;
+    int releasedDuringJump;
+    int departingSurface;
     int lastJump;
     int bumpOther;             // index of the most recently bumped car, -1
     int ballTouchTick;         // last tick with ball contact, -1
