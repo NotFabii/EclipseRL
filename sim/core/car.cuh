@@ -811,6 +811,7 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
         }
     }
 
+    const bool wasFlipping = c.isFlipping != 0;
     // ---- _UpdateAirTorque (fewer than 3 wheels) ----
     if (nContact < 3) {
         const bool updateAirControl = nContact == 0;
@@ -864,7 +865,8 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
     }
 
     // ---- _UpdateAutoRoll ----
-    if (ctl.throttle != 0 && nContact < 4 && !c.isFlipping && (nContact > 0 || c.worldContact)) {
+    // AutoRoll does not fire on the tick isFlipping clears on a 3-wheel landing (37/37 verified in real RL).
+    if (ctl.throttle != 0 && nContact < 4 && !wasFlipping && (nContact > 0 || c.worldContact)) {
         V3 gUp;
         if (nContact > 0) {
             gUp = isZero(c.wheelNormal) ? up : safeNormalized(c.wheelNormal);
@@ -882,6 +884,12 @@ ESIM_HD void carPreTick(const ArenaView& A, CarState& c, const Controls& ctl, co
         c.totalTorque += mul(inverse(Iw), tf + tr) * CAR_AUTOROLL_TORQUE;
     }
     c.worldContact = 0;
+
+    // Clamp jump/flip impulses to CAR_MAX_SPEED before wheel rays/friction and force integration (matches real RL).
+    {
+        const float vmax = (cfg.isDefaultSoccar ? CAR_MAX_SPEED : cfg.carMaxSpeed) * UU_TO_BT;
+        if (len2(c.vel) > vmax * vmax) c.vel = btNormalize(c.vel) * vmax;
+    }
 
     // 1. Cast wheel rays against arena, ball, and other cars
     WheelTick w[4];

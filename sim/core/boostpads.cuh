@@ -139,7 +139,7 @@ ESIM_HD void padsCheckCar(const PadState& p, PadTick& t, const CarState& c, int 
                 const V3 cmin = ctr - e, cmax = ctr + e;
                 col = (bmax.x > cmin.x && bmax.y > cmin.y && bmax.z > cmin.z) && (bmin.x < cmax.x && bmin.y < cmax.y && bmin.z < cmax.z);
             } else {
-                const float rad = (big ? 208.f : 144.f) * UU_TO_BT;
+                const float rad = (big ? 208.f : 176.f) * UU_TO_BT;
                 const float dx = c.pos.x - pb.x, dy = c.pos.y - pb.y;
                 if (dx * dx + dy * dy < rad * rad) col = fabsf(c.pos.z - pb.z) < 95.f * UU_TO_BT;
             }
@@ -178,7 +178,7 @@ ESIM_HD void padsCheckCar(const PadState& p, PadTick& t, const CarState& c, int 
             const V3 cmin = ctr - e, cmax = ctr + e;
             col = (bmax.x > cmin.x && bmax.y > cmin.y && bmax.z > cmin.z) && (bmin.x < cmax.x && bmin.y < cmax.y && bmin.z < cmax.z);
         } else {
-            const float rad = (big ? 208.f : 144.f) * UU_TO_BT;
+            const float rad = (big ? 208.f : 176.f) * UU_TO_BT;
             const float dx = c.pos.x - pb.x, dy = c.pos.y - pb.y;
             if (dx * dx + dy * dy < rad * rad) col = fabsf(c.pos.z - pb.z) < 95.f * UU_TO_BT;
         }

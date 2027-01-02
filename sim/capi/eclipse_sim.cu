@@ -187,8 +187,8 @@ __device__ __forceinline__ void stCar(const CarState& k, uint32_t* __restrict__ 
     stI(g, b + 41, i, n, k.bpKey);
 }
 
-// Fast pad load/store: skips all 17 cooldown words when inactiveMask == 0!
-__device__ __forceinline__ void ldPadsDyn(PadState& p, const uint32_t* __restrict__ g, int i, int n, int nCars) {
+// Fast sparse pad load/store: only touches words whose cooldown bits are active in mask/prevMask.
+__device__ __forceinline__ uint64_t ldPadsDyn(PadState& p, const uint32_t* __restrict__ g, int i, int n, int nCars) {
     const int b = padW0(nCars);
     const uint64_t mask = (uint64_t)ldU(g, b + 17, i, n) | ((uint64_t)ldU(g, b + 18, i, n) << 32);
     if (mask == 0ull) {
@@ -196,9 +196,14 @@ __device__ __forceinline__ void ldPadsDyn(PadState& p, const uint32_t* __restric
         for (int k = 0; k < N_PADS; k++) p.cooldown[k] = 0.f;
     } else {
         for (int w = 0; w < 17; w++) {
-            const uint32_t pk = ldU(g, b + w, i, n);
-            p.cooldown[2 * w]     = (float)(pk & 0xFFFFu) * TICK_DT;
-            p.cooldown[2 * w + 1] = (float)(pk >> 16) * TICK_DT;
+            if (((mask >> (2 * w)) & 3ull) != 0ull) {
+                const uint32_t pk = ldU(g, b + w, i, n);
+                p.cooldown[2 * w]     = (float)(pk & 0xFFFFu) * TICK_DT;
+                p.cooldown[2 * w + 1] = (float)(pk >> 16) * TICK_DT;
+            } else {
+                p.cooldown[2 * w]     = 0.f;
+                p.cooldown[2 * w + 1] = 0.f;
+            }
         }
     }
     for (int c = 0; c < 6; c++) {
@@ -210,20 +215,24 @@ __device__ __forceinline__ void ldPadsDyn(PadState& p, const uint32_t* __restric
             p.prevLocked[c] = 0ull;
         }
     }
+    return mask;
 }
 
-__device__ __forceinline__ void stPadsDyn(const PadState& p, uint32_t* __restrict__ g, int i, int n, int nCars) {
+__device__ __forceinline__ void stPadsDyn(const PadState& p, uint32_t* __restrict__ g, int i, int n, int nCars, uint64_t prevMask = ~0ull) {
     const int b = padW0(nCars);
     uint64_t mask = 0ull;
     for (int w = 0; w < 17; w++) {
-        const uint32_t t0 = (uint32_t)rintf(p.cooldown[2 * w] * 120.f);
-        const uint32_t t1 = (uint32_t)rintf(p.cooldown[2 * w + 1] * 120.f);
+        const uint32_t t0 = (p.cooldown[2 * w] > 0.f) ? (uint32_t)rintf(p.cooldown[2 * w] * 120.f) : 0u;
+        const uint32_t t1 = (p.cooldown[2 * w + 1] > 0.f) ? (uint32_t)rintf(p.cooldown[2 * w + 1] * 120.f) : 0u;
         if (t0) mask |= 1ull << (2 * w);
         if (t1) mask |= 1ull << (2 * w + 1);
-        stU(g, b + w, i, n, (t0 & 0xFFFFu) | ((t1 & 0xFFFFu) << 16));
+        if (t0 != 0u || t1 != 0u || (((prevMask >> (2 * w)) & 3ull) != 0ull))
+            stU(g, b + w, i, n, (t0 & 0xFFFFu) | ((t1 & 0xFFFFu) << 16));
     }
-    stU(g, b + 17, i, n, (uint32_t)(mask & 0xFFFFFFFFull));
-    stU(g, b + 18, i, n, (uint32_t)(mask >> 32));
+    if (mask != prevMask) {
+        stU(g, b + 17, i, n, (uint32_t)(mask & 0xFFFFFFFFull));
+        stU(g, b + 18, i, n, (uint32_t)(mask >> 32));
+    }
     for (int c = 0; c < nCars; c++) {
         stU(g, b + 19 + 2 * c, i, n, (uint32_t)(p.prevLocked[c] & 0xFFFFFFFFull));
         stU(g, b + 20 + 2 * c, i, n, (uint32_t)(p.prevLocked[c] >> 32));
@@ -809,6 +818,38 @@ __device__ __forceinline__ bool needsContacts(const ArenaView& A, const uint32_t
 }
 
 template <int MAX_NC>
+__device__ __noinline__ bool stepFreeGoalReset(BallState& ball, PadState& pads, int& tick, uint32_t* __restrict__ g,
+                                               int nSims, int nCars, int freezeOnGoal, int32_t* __restrict__ goal,
+                                               const Aux& aux, const CarConst& K, const SimCfg& cfg, int subTick, int i)
+{
+    const int gHit = checkGoal(ball, cfg, aux.customCfg);
+    if (!gHit) return false;
+    if (!handleGoalScored(gHit, freezeOnGoal, goal, aux, i)) return false;
+    CarState cars[MAX_NC];
+    for (int c = 0; c < nCars; c++) ldCar(cars[c], g, c, i, nSims);
+    const unsigned key = hmix(aux.seed, (unsigned)i, (*aux.dCounter) * 31u + (unsigned)subTick);
+    kickoffKeepBroadphaseDyn(ball, cars, nCars, pads, tick, key, K.spawnZ, aux.nBlue, cfg, aux.customCfg);
+    forgetContactsDyn(aux, i, nSims, nCars);
+    resetModeStateDyn(aux, cfg, i, nCars);
+    stBall(ball, g, i, nSims);
+    for (int c = 0; c < nCars; c++) stCar(cars[c], g, c, i, nSims);
+    return true;
+}
+
+template <int MAX_NC>
+__device__ __noinline__ void stepContactsGoalReset(BallState& ball, CarState* cars, PadState& pads, int& tick,
+                                                   int nSims, int nCars, int freezeOnGoal, int32_t* __restrict__ goal,
+                                                   const Aux& aux, const CarConst& K, const SimCfg& cfg, int subTick, int i, int gHit)
+{
+    if (handleGoalScored(gHit, freezeOnGoal, goal, aux, i)) {
+        const unsigned key = hmix(aux.seed, (unsigned)i, (*aux.dCounter) * 31u + (unsigned)subTick);
+        kickoffKeepBroadphaseDyn(ball, cars, nCars, pads, tick, key, K.spawnZ, aux.nBlue, cfg, aux.customCfg);
+        forgetContactsDyn(aux, i, nSims, nCars);
+        resetModeStateDyn(aux, cfg, i, nCars);
+    }
+}
+
+template <int MAX_NC>
 __device__ __forceinline__ void stepFree(const ArenaView& A, uint32_t* __restrict__ g, int nSims, int nCars, int freezeOnGoal,
                                          const float* __restrict__ ctlIn, int32_t* __restrict__ goal, const Aux& aux,
                                          int bodyId, const SimCfg& cfg, int subTick, int i)
@@ -819,7 +860,7 @@ __device__ __forceinline__ void stepFree(const ArenaView& A, uint32_t* __restric
 
     // ---- ZERO-STACK FAST PATH (open-air OR flat-floor ball + 1 scalar CarState reused per car!) ----
     PadState pads;
-    ldPadsDyn(pads, g, i, nSims, nCars);
+    uint64_t padMask = ldPadsDyn(pads, g, i, nSims, nCars);
     int tick = ldI(g, tickW(nCars), i, nSims);
 
     PadTick pt;
@@ -889,23 +930,13 @@ __device__ __forceinline__ void stepFree(const ArenaView& A, uint32_t* __restric
 
     // Extra modes (e.g. Dropshot floor-hole goal inside safe interior) or custom goal boxes can score during stepFree
     if (!cfg.isDefaultSoccar) {
-        const int gHit = checkGoal(ball, cfg, aux.customCfg);
-        if (gHit) {
-            if (handleGoalScored(gHit, freezeOnGoal, goal, aux, i)) {
-                CarState cars[MAX_NC];
-                for (int c = 0; c < nCars; c++) ldCar(cars[c], g, c, i, nSims);
-                const unsigned key = hmix(aux.seed, (unsigned)i, (*aux.dCounter) * 31u + (unsigned)subTick);
-                kickoffKeepBroadphaseDyn(ball, cars, nCars, pads, tick, key, K.spawnZ, aux.nBlue, cfg, aux.customCfg);
-                forgetContactsDyn(aux, i, nSims, nCars);
-                resetModeStateDyn(aux, cfg, i, nCars);
-                stBall(ball, g, i, nSims);
-                for (int c = 0; c < nCars; c++) stCar(cars[c], g, c, i, nSims);
-                respawn = true;
-            }
+        if (stepFreeGoalReset<MAX_NC>(ball, pads, tick, g, nSims, nCars, freezeOnGoal, goal, aux, K, cfg, subTick, i)) {
+            padMask = ~0ull;
+            respawn = true;
         }
     }
 
-    stPadsDyn(pads, g, i, nSims, nCars);
+    stPadsDyn(pads, g, i, nSims, nCars, padMask);
     stI(g, tickW(nCars), i, nSims, tick);
     aux.respawnDue[i] = respawn;
 }
@@ -972,24 +1003,41 @@ __global__ void __launch_bounds__(128)
 kCarTris(ArenaView A, const uint32_t* __restrict__ g, int nSims, Aux aux, int bodyId)
 {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= aux.slowCount[1]) return;
-    const NearCar car = loadNear(g, nSims, aux, aux.nearList[tid]);
-    const CarConst& K = cBodies[bodyId];
-    const V3 cOrig = mul(car.rot, K.hitboxOfs) + car.pos;
+    const bool valid = tid < aux.slowCount[1];
+    NearCar car;
     uint16_t found[MAX_TRIS];
     int n = 0;
-    if (!inBallSafe(A, cOrig)) {
-        CarWorldCtx x;
-        x.pos = car.pos; x.rot = car.rot; x.thr = K.contactThr;
-        TriSearch search(A, x, K, cOrig);
-        TriData tri;
-        for (int ti; (ti = search.next(tri)) >= 0; n++) {
-            if (n == MAX_TRIS) { n = TRIS_IN_PLACE; break; }
-            found[n] = (uint16_t)ti;
+    if (valid) {
+        car = loadNear(g, nSims, aux, aux.nearList[tid]);
+        const CarConst& K = cBodies[bodyId];
+        const V3 cOrig = mul(car.rot, K.hitboxOfs) + car.pos;
+        if (!inBallSafe(A, cOrig)) {
+            CarWorldCtx x;
+            x.pos = car.pos; x.rot = car.rot; x.thr = K.contactThr;
+            TriSearch search(A, x, K, cOrig);
+            TriData tri;
+            for (int ti; (ti = search.next(tri)) >= 0; n++) {
+                if (n == MAX_TRIS) { n = TRIS_IN_PLACE; break; }
+                found[n] = (uint16_t)ti;
+            }
         }
     }
+    // Warp-aggregated prefix sum: 1 atomicAdd per warp instead of per car.
+    const int myN = (n > 0) ? n : 0;
+    int inc = myN;
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int v = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+        if (lane >= off) inc += v;
+    }
+    const int total = __shfl_sync(0xFFFFFFFFu, inc, 31);
+    int warpBase = 0;
+    if (total > 0 && lane == 31) warpBase = atomicAdd(&aux.slowCount[2], total);
+    warpBase = __shfl_sync(0xFFFFFFFFu, warpBase, 31);
+    if (!valid) return;
     if (n > 0) {
-        const int at = atomicAdd(&aux.slowCount[2], n);
+        const int at = warpBase + (inc - myN);
         if (at + n <= aux.triRoom) {
             aux.triFirst[car.slot] = at;
             for (int k = 0; k < n; k++) { aux.triSlot[at + k] = car.slot; aux.tris[at + k] = found[k]; }
@@ -1091,7 +1139,7 @@ __device__ __forceinline__ void stepContacts(const ArenaView& A, uint32_t* __res
         ldFT(aux.ft, c, i, nSims, cars[c].totalForce, cars[c].totalTorque);
         cars[c].vel0 = ldVel0(aux.ft, nCars, c, i, nSims);
     }
-    ldPadsDyn(pads, g, i, nSims, nCars);
+    uint64_t padMask = ldPadsDyn(pads, g, i, nSims, nCars);
     int tick = ldI(g, tickW(nCars), i, nSims);
 
     PadTick pt;
@@ -1140,12 +1188,8 @@ __device__ __forceinline__ void stepContacts(const ArenaView& A, uint32_t* __res
 
     const int gHit = checkGoal(ball, cfg, aux.customCfg);
     if (gHit) {
-        if (handleGoalScored(gHit, freezeOnGoal, goal, aux, i)) {
-            const unsigned key = hmix(aux.seed, (unsigned)i, (*aux.dCounter) * 31u + (unsigned)subTick);
-            kickoffKeepBroadphaseDyn(ball, cars, nCars, pads, tick, key, K.spawnZ, aux.nBlue, cfg, aux.customCfg);
-            forgetContactsDyn(aux, i, nSims, nCars);
-            resetModeStateDyn(aux, cfg, i, nCars);
-        }
+        stepContactsGoalReset<MAX_NC>(ball, cars, pads, tick, nSims, nCars, freezeOnGoal, goal, aux, K, cfg, subTick, i, gHit);
+        padMask = ~0ull;
     }
 
     bool respawn = false;
@@ -1153,7 +1197,7 @@ __device__ __forceinline__ void stepContacts(const ArenaView& A, uint32_t* __res
     aux.respawnDue[i] = respawn;
     stBall(ball, g, i, nSims);
     for (int c = 0; c < nCars; c++) stCar(cars[c], g, c, i, nSims);
-    stPadsDyn(pads, g, i, nSims, nCars);
+    stPadsDyn(pads, g, i, nSims, nCars, padMask);
     stI(g, tickW(nCars), i, nSims, tick);
 }
 
@@ -2216,8 +2260,8 @@ __global__ void kSetState(uint32_t* __restrict__ g, int nSims, int nCars, const 
     aux.epTicks[i] = 0;
 }
 
-__global__ void kSetStateExt(uint32_t* __restrict__ g, int nSims, int nCars, const float* __restrict__ in,
-                             const uint8_t* __restrict__ mask, Aux aux)
+__global__ void kSetStateExt(ArenaView A, uint32_t* __restrict__ g, int nSims, int nCars, int bodyId,
+                             const float* __restrict__ in, const uint8_t* __restrict__ mask, Aux aux)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nSims) return;
@@ -2257,12 +2301,32 @@ __global__ void kSetStateExt(uint32_t* __restrict__ g, int nSims, int nCars, con
         k.handbrakeVal = s[30];
         k.supersonicTime = s[31];
         k.boostingTime = s[32];
+        if (k.boostingTime > 0.f) k.isBoosting = 1;
         k.demoRespawnTimer = s[33];
         k.worldContact = s[34] > 0.5f ? 1 : 0;
         k.worldContactNormal = v3(s[35], s[36], s[37]);
-        k.wheelContacts = ((int)rintf(s[38])) & 0xF;
-        if (k.onGround && k.wheelContacts == 0) k.wheelContacts = 15;
-        if (k.onGround || k.wheelContacts != 0) k.wheelNormal = up2;
+        if (s[38] < 0.f) {
+            const CarConst& K = cBodies[bodyId];
+            const M3 Iw = invInertiaWorld(K, k.rot);
+            int wc = 0;
+            V3 wn = zero3();
+            for (int wi = 0; wi < 4; wi++) {
+                WheelTick wt{};
+                float ep = 0.f;
+                wheelRay<CarPoseLite>(A, k, K, wi, wt, ep, Iw, nullptr, nullptr, 0, -1);
+                if (wt.inContact) {
+                    wc |= (1 << wi);
+                    wn += wt.contactNormal;
+                }
+            }
+            k.wheelContacts = wc;
+            k.wheelNormal = wn;
+            k.onGround = popcount4(wc) >= 3 ? 1 : 0;
+        } else {
+            k.wheelContacts = ((int)rintf(s[38])) & 0xF;
+            if (k.onGround && k.wheelContacts == 0) k.wheelContacts = 15;
+            if (k.onGround || k.wheelContacts != 0) k.wheelNormal = up2;
+        }
         k.flipRelTorque = v3(s[39], s[40], 0.f);
         k.lastJump = s[41] > 0.5f ? 1 : 0;
         k.departingSurface = k.onGround && (k.hasJumped || k.isJumping);
@@ -2554,7 +2618,7 @@ ESIM_API void* esim_create_mode(void* arena, int nSims, int nBlue, int nOrange, 
     int dev = 0, smCount = 24;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, dev);
-    e->maxSlowBlocks = std::min((nSims + 63) / 64, std::max(1, smCount * 2));
+    e->maxSlowBlocks = std::min((nSims + 63) / 64, std::max(1, smCount * 4));
     e->aux.solverStride = e->maxSlowBlocks * 64;
 
     const int pairs = nCars * (nCars - 1) / 2;
@@ -2920,7 +2984,7 @@ ESIM_API int esim_set_state_ext(void* env, const float* stateIn, const uint8_t* 
     Env* e = (Env*)env;
     cudaStream_t s = (cudaStream_t)stream;
     const int bs = 128, nb = (e->nSims + bs - 1) / bs;
-    kSetStateExt<<<nb, bs, 0, s>>>(e->state, e->nSims, e->nCars, stateIn, mask, e->aux);
+    kSetStateExt<<<nb, bs, 0, s>>>(e->arena->dv, e->state, e->nSims, e->nCars, e->bodyId, stateIn, mask, e->aux);
     CKR(cudaGetLastError(), 1);
     return 0;
 }
