@@ -162,7 +162,7 @@ ESIM_HD bool carTriNear(const CarWorldCtx& x, const CarConst& K, V3 cOrig, const
     if (fminf(fminf(t.a.z, t.b.z), t.c.z) > aMax.z) return false;
     if (fmaxf(fmaxf(t.a.z, t.b.z), t.c.z) < aMin.z) return false;
     {
-        V3 tn = btNormalize(cross(t.b - t.a, t.c - t.a));
+        V3 tn = t.n;
         V3 lp = boxSupport(mul(Rinv, tn), K.halfExt);
         V3 wp = mul(x.rot, lp) + cOrig;
         if (dot(tn, t.a) - dot(tn, wp) > x.thr) return false;

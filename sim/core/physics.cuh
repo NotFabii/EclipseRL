@@ -352,7 +352,7 @@ ESIM_HD void ballOnHit(BallState& b, CarState& c, int tick, float extraScale = 1
 // both directions are judged before anything happens: two supersonic cars demolish each other (measured in the game), and
 // the order of the cars does not matter.
 // RocketSim defaults: DemoMode NORMAL (demo only when supersonic), no team demos, bumpForceScale 1, cooldown 0.25 s.
-ESIM_HD void carCarCallback(CarState* cars, int a, int b, const CarConst& K, V3 nFromBtoA, V3 relA, V3 relB,
+ESIM_HD_NOINLINE void carCarCallback(CarState* cars, int a, int b, const CarConst& K, V3 nFromBtoA, V3 relA, V3 relB,
                             int demoMode = DEMO_NORMAL, uint8_t powerHitterMask = 0)
 {
     auto vdot = [](V3 p, V3 q) { return ((p.x * q.x + p.y * q.y) + p.z * q.z) + 0.f; };
@@ -536,6 +536,7 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
     bool dz[NC];
     for (int c = 0; c < nCars; c++) { dz[c] = cars[c].isDemoed != 0 || cars[c].justRespawned != 0; cars[c].justRespawned = 0; }
     // --- Ball: sleep state (sleeps when at rest on floor or any arena surface, or when frozen by Rumble Freezer)
+    Manifold bman[BALL_MANIFOLDS];
     bool ballSleepAtStart = ballFrozen;
     if (!ballSleepAtStart && !skipBallFloor && isZero(ball.vel) && isZero(ball.ang)) {
         if (ball.pos.z <= (cfg.ballRestZ_UU() + 1.f) * UU_TO_BT) ballSleepAtStart = true;
@@ -543,8 +544,7 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
             const float extraR = fmaxf(0.f, ballR - BALL_R_BT);
             const bool inSafe = (extraR == 0.f) ? inBallSafe(A, ball.pos) : inBallSafeR(A, ball.pos, extraR);
             if (!inSafe) {
-                Manifold tmpMan[BALL_MANIFOLDS];
-                ballSleepAtStart = ballArenaContacts(A, tmpMan, ball.pos, identity3(), ballR, ballThr, isSnow, skipBallFloor);
+                ballSleepAtStart = ballArenaContacts(A, bman, ball.pos, identity3(), ballR, ballThr, isSnow, skipBallFloor);
             }
         }
     }
@@ -647,7 +647,6 @@ ESIM_HD_NOINLINE void physicsStepFullT(const ArenaView& A, BallState& ball, CarS
     }
     int tag[1 + NC];
     for (int o = 0; o < nObj; o++) tag[o] = ufFind(o);
-    Manifold bman[BALL_MANIFOLDS];
     if (!ballSleepAtStart) ballArenaContacts(A, bman, ball.pos, identity3(), ballR, ballThr, isSnow, skipBallFloor);
     else for (int m = 0; m < BALL_MANIFOLDS; m++) { bman[m].obj = -1; bman[m].n = 0; }
     ESIM_PMARK(19);
